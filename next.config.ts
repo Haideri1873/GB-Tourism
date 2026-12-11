@@ -1,5 +1,16 @@
 import type { NextConfig } from "next";
 
+const supabaseUrl =
+  process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || "";
+let supabaseHostname: string | null = null;
+try {
+  if (supabaseUrl) {
+    supabaseHostname = new URL(supabaseUrl).hostname;
+  }
+} catch {
+  supabaseHostname = null;
+}
+
 const securityHeaders = [
   {
     key: "X-Frame-Options",
@@ -43,6 +54,22 @@ const nextConfig: NextConfig = {
   partialPrefetching: true,
   images: {
     unoptimized: true,
+    remotePatterns: [
+      {
+        protocol: "https",
+        hostname: "*.supabase.co",
+        pathname: "/storage/v1/object/**",
+      },
+      ...(supabaseHostname && !supabaseHostname.endsWith(".supabase.co")
+        ? [
+            {
+              protocol: "https" as const,
+              hostname: supabaseHostname,
+              pathname: "/storage/v1/object/**",
+            },
+          ]
+        : []),
+    ],
   },
   async headers() {
     return [

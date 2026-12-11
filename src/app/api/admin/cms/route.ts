@@ -8,7 +8,7 @@ export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request, "cms:read");
   if (!auth.ok) return auth.response;
 
-  return NextResponse.json({ settings: getLiveCmsSettings() });
+  return NextResponse.json({ settings: await getLiveCmsSettings() });
 }
 
 export async function PUT(request: NextRequest) {
@@ -22,7 +22,7 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  const current = getLiveCmsSettings();
+  const current = await getLiveCmsSettings();
   const s = (key: keyof typeof DEFAULT_CMS_SETTINGS, max = 500) =>
     body[key] !== undefined
       ? sanitizeText(body[key], max)
@@ -37,8 +37,12 @@ export async function PUT(request: NextRequest) {
     ...current,
     siteName: s("siteName", 60) || current.siteName,
     tagline: s("tagline", 100),
-    logoUrl: body.logoUrl !== undefined ? sanitizeUrl(body.logoUrl) : current.logoUrl,
-    faviconUrl: body.faviconUrl !== undefined ? sanitizeUrl(body.faviconUrl) || "/favicon.ico" : current.faviconUrl,
+    logoUrl:
+      body.logoUrl !== undefined ? sanitizeUrl(body.logoUrl) : current.logoUrl,
+    faviconUrl:
+      body.faviconUrl !== undefined
+        ? sanitizeUrl(body.faviconUrl) || "/favicon.ico"
+        : current.faviconUrl,
     heroTitleLine1: s("heroTitleLine1", 120),
     heroTitleLine2: s("heroTitleLine2", 120),
     heroSubtitle: s("heroSubtitle", 300),
@@ -83,10 +87,23 @@ export async function PUT(request: NextRequest) {
     seo:
       body.seo && typeof body.seo === "object"
         ? {
-            siteTitle: sanitizeText((body.seo as Record<string, unknown>).siteTitle, 140) || current.seo.siteTitle,
-            metaDescription: sanitizeText((body.seo as Record<string, unknown>).metaDescription, 300) || current.seo.metaDescription,
-            ogImage: sanitizeUrl((body.seo as Record<string, unknown>).ogImage) || current.seo.ogImage,
-            canonicalBase: sanitizeUrl((body.seo as Record<string, unknown>).canonicalBase) || current.seo.canonicalBase,
+            siteTitle:
+              sanitizeText(
+                (body.seo as Record<string, unknown>).siteTitle,
+                140
+              ) || current.seo.siteTitle,
+            metaDescription:
+              sanitizeText(
+                (body.seo as Record<string, unknown>).metaDescription,
+                300
+              ) || current.seo.metaDescription,
+            ogImage:
+              sanitizeUrl((body.seo as Record<string, unknown>).ogImage) ||
+              current.seo.ogImage,
+            canonicalBase:
+              sanitizeUrl(
+                (body.seo as Record<string, unknown>).canonicalBase
+              ) || current.seo.canonicalBase,
             robotsAllowAll:
               (body.seo as Record<string, unknown>).robotsAllowAll !== undefined
                 ? Boolean((body.seo as Record<string, unknown>).robotsAllowAll)
@@ -95,13 +112,16 @@ export async function PUT(request: NextRequest) {
         : current.seo,
   };
 
-  const db = getDb();
+  const db = await getDb();
   const now = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO website_settings (key, value_json, updated_at) VALUES ('cms', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-  ).run(JSON.stringify(nextSettings), now);
+  await db.execute(
+    `INSERT INTO public.website_settings (key, value_json, updated_at)
+     VALUES ('cms', $1::jsonb, $2)
+     ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
+    [JSON.stringify(nextSettings), now]
+  );
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "UPDATE_WEBSITE_CMS",

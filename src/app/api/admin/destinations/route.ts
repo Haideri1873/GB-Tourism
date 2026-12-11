@@ -4,14 +4,19 @@ import { getDb } from "@/lib/db";
 import { getLiveDestinations } from "@/lib/publicData";
 import { recordAuditLog, requireAdmin } from "@/lib/auth";
 import { revalidateDestinationCache } from "@/lib/revalidateCache";
-import { sanitizeSlug, sanitizeText, sanitizeUrl } from "@/lib/security";
+import {
+  isValidUuid,
+  sanitizeSlug,
+  sanitizeText,
+  sanitizeUrl,
+} from "@/lib/security";
 
 export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request, "destinations:read");
   if (!auth.ok) return auth.response;
 
   return NextResponse.json({
-    destinations: getLiveDestinations({ includeUnpublished: true }),
+    destinations: await getLiveDestinations({ includeUnpublished: true }),
   });
 }
 
@@ -38,8 +43,12 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const db = getDb();
-  if (db.prepare(`SELECT id FROM destinations WHERE slug = ?`).get(slug)) {
+  const db = await getDb();
+  if (
+    await db.queryOne(`SELECT id FROM public.destinations WHERE slug = $1`, [
+      slug,
+    ])
+  ) {
     return NextResponse.json(
       { error: `Destination '${slug}' already exists.` },
       { status: 409 }
@@ -67,43 +76,44 @@ export async function POST(request: NextRequest) {
     ? Number(body.displayOrder)
     : 50;
 
-  db.prepare(
+  await db.execute(
     `
-    INSERT INTO destinations (
+    INSERT INTO public.destinations (
       id, slug, name, tagline, short_intro, country, region, city_or_valley, elevation,
       best_season, travel_time, coordinates, image, gallery_json, display_order,
       description, travel_guide, highlights_json, rating, featured_on_home,
       is_published, seo_title, seo_description, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 4.8, ?, ?, ?, ?, ?, ?)
-  `
-  ).run(
-    id,
-    slug,
-    name,
-    sanitizeText(body.tagline, 120) || "Scenic Valley",
-    shortIntro,
-    sanitizeText(body.country, 80) || "Pakistan",
-    region,
-    sanitizeText(body.cityOrValley, 120) || name,
-    sanitizeText(body.elevation, 40) || "2,200 m",
-    sanitizeText(body.bestSeason, 80) || "April – October",
-    sanitizeText(body.travelTime, 120) || "Road access via KKH",
-    sanitizeText(body.coordinates, 60) || "",
-    image,
-    JSON.stringify(gallery),
-    displayOrder,
-    description,
-    sanitizeText(body.travelGuide, 3000) || null,
-    JSON.stringify(highlights),
-    body.featuredOnHome ? 1 : 0,
-    body.isPublished !== false ? 1 : 0,
-    sanitizeText(body.seoTitle, 160) || `${name} Travel Guide — ExploreGB`,
-    sanitizeText(body.seoDescription, 300) || description.slice(0, 155),
-    now,
-    now
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16, $17, $18::jsonb, 4.8, $19, $20, $21, $22, $23, $24)
+  `,
+    [
+      id,
+      slug,
+      name,
+      sanitizeText(body.tagline, 120) || "Scenic Valley",
+      shortIntro,
+      sanitizeText(body.country, 80) || "Pakistan",
+      region,
+      sanitizeText(body.cityOrValley, 120) || name,
+      sanitizeText(body.elevation, 40) || "2,200 m",
+      sanitizeText(body.bestSeason, 80) || "April – October",
+      sanitizeText(body.travelTime, 120) || "Road access via KKH",
+      sanitizeText(body.coordinates, 60) || "",
+      image,
+      JSON.stringify(gallery),
+      displayOrder,
+      description,
+      sanitizeText(body.travelGuide, 3000) || null,
+      JSON.stringify(highlights),
+      Boolean(body.featuredOnHome),
+      body.isPublished !== false,
+      sanitizeText(body.seoTitle, 160) || `${name} Travel Guide — ExploreGB`,
+      sanitizeText(body.seoDescription, 300) || description.slice(0, 155),
+      now,
+      now,
+    ]
   );
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "CREATE_DESTINATION",
@@ -129,14 +139,18 @@ export async function PATCH(request: NextRequest) {
   }
 
   const id = sanitizeText(body.id, 80);
-  if (!id) {
-    return NextResponse.json({ error: "Destination id required" }, { status: 400 });
+  if (!isValidUuid(id)) {
+    return NextResponse.json(
+      { error: "Destination id required" },
+      { status: 400 }
+    );
   }
 
-  const db = getDb();
-  const existing = db.prepare(`SELECT * FROM destinations WHERE id = ?`).get(id) as
-    | Record<string, string | number | null>
-    | undefined;
+  const db = await getDb();
+  const existing = await db.queryOne<Record<string, unknown>>(
+    `SELECT * FROM public.destinations WHERE id = $1`,
+    [id]
+  );
   if (!existing) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
@@ -146,9 +160,10 @@ export async function PATCH(request: NextRequest) {
       ? sanitizeSlug(body.slug) || String(existing.slug)
       : String(existing.slug);
   if (nextSlug !== String(existing.slug)) {
-    const slugConflict = db
-      .prepare(`SELECT id FROM destinations WHERE slug = ? AND id != ?`)
-      .get(nextSlug, id);
+    const slugConflict = await db.queryOne(
+      `SELECT id FROM public.destinations WHERE slug = $1 AND id != $2`,
+      [nextSlug, id]
+    );
     if (slugConflict) {
       return NextResponse.json(
         { error: "Another destination already uses this slug." },
@@ -164,60 +179,99 @@ export async function PATCH(request: NextRequest) {
   const nextGallery = Array.isArray(body.gallery)
     ? JSON.stringify(
         Array.from(
-          new Set(body.gallery.map((g) => sanitizeUrl(g)).filter(Boolean) as string[])
+          new Set(
+            body.gallery.map((g) => sanitizeUrl(g)).filter(Boolean) as string[]
+          )
         )
       )
-    : existing.gallery_json ?? "[]";
+    : typeof existing.gallery_json === "string"
+      ? existing.gallery_json
+      : JSON.stringify(existing.gallery_json ?? []);
+
+  const nextHighlights = Array.isArray(body.highlights)
+    ? JSON.stringify(
+        body.highlights.map((h) => sanitizeText(h, 160)).filter(Boolean)
+      )
+    : typeof existing.highlights_json === "string"
+      ? existing.highlights_json
+      : JSON.stringify(existing.highlights_json ?? []);
 
   const now = new Date().toISOString();
-  db.prepare(
+  await db.execute(
     `
-    UPDATE destinations
-    SET slug = ?, name = ?, tagline = ?, short_intro = ?, country = ?, region = ?, elevation = ?,
-        best_season = ?, travel_time = ?, coordinates = ?, image = ?, gallery_json = ?,
-        display_order = ?, description = ?, travel_guide = ?, highlights_json = ?,
-        featured_on_home = ?, is_published = ?, seo_title = ?, seo_description = ?,
-        updated_at = ?
-    WHERE id = ?
-  `
-  ).run(
-    nextSlug,
-    body.name !== undefined ? sanitizeText(body.name, 120) : existing.name,
-    body.tagline !== undefined ? sanitizeText(body.tagline, 120) : existing.tagline,
-    body.shortIntro !== undefined
-      ? sanitizeText(body.shortIntro, 300)
-      : existing.short_intro ?? existing.tagline,
-    body.country !== undefined ? sanitizeText(body.country, 80) : existing.country,
-    body.region !== undefined ? sanitizeText(body.region, 120) : existing.region,
-    body.elevation !== undefined ? sanitizeText(body.elevation, 40) : existing.elevation,
-    body.bestSeason !== undefined ? sanitizeText(body.bestSeason, 80) : existing.best_season,
-    body.travelTime !== undefined ? sanitizeText(body.travelTime, 120) : existing.travel_time,
-    body.coordinates !== undefined ? sanitizeText(body.coordinates, 60) : existing.coordinates,
-    nextImage,
-    nextGallery,
-    body.displayOrder !== undefined && Number.isFinite(Number(body.displayOrder))
-      ? Number(body.displayOrder)
-      : Number(existing.display_order ?? 100),
-    body.description !== undefined ? sanitizeText(body.description, 4000) : existing.description,
-    body.travelGuide !== undefined ? sanitizeText(body.travelGuide, 3000) : existing.travel_guide,
-    Array.isArray(body.highlights)
-      ? JSON.stringify(body.highlights.map((h) => sanitizeText(h, 160)).filter(Boolean))
-      : existing.highlights_json,
-    body.featuredOnHome !== undefined ? (body.featuredOnHome ? 1 : 0) : existing.featured_on_home,
-    body.isPublished !== undefined ? (body.isPublished ? 1 : 0) : existing.is_published,
-    body.seoTitle !== undefined ? sanitizeText(body.seoTitle, 160) : existing.seo_title,
-    body.seoDescription !== undefined ? sanitizeText(body.seoDescription, 300) : existing.seo_description,
-    now,
-    id
+    UPDATE public.destinations
+    SET slug = $1, name = $2, tagline = $3, short_intro = $4, country = $5, region = $6, elevation = $7,
+        best_season = $8, travel_time = $9, coordinates = $10, image = $11, gallery_json = $12::jsonb,
+        display_order = $13, description = $14, travel_guide = $15, highlights_json = $16::jsonb,
+        featured_on_home = $17, is_published = $18, seo_title = $19, seo_description = $20,
+        updated_at = $21
+    WHERE id = $22
+  `,
+    [
+      nextSlug,
+      body.name !== undefined ? sanitizeText(body.name, 120) : existing.name,
+      body.tagline !== undefined
+        ? sanitizeText(body.tagline, 120)
+        : existing.tagline,
+      body.shortIntro !== undefined
+        ? sanitizeText(body.shortIntro, 300)
+        : existing.short_intro ?? existing.tagline,
+      body.country !== undefined
+        ? sanitizeText(body.country, 80)
+        : existing.country,
+      body.region !== undefined
+        ? sanitizeText(body.region, 120)
+        : existing.region,
+      body.elevation !== undefined
+        ? sanitizeText(body.elevation, 40)
+        : existing.elevation,
+      body.bestSeason !== undefined
+        ? sanitizeText(body.bestSeason, 80)
+        : existing.best_season,
+      body.travelTime !== undefined
+        ? sanitizeText(body.travelTime, 120)
+        : existing.travel_time,
+      body.coordinates !== undefined
+        ? sanitizeText(body.coordinates, 60)
+        : existing.coordinates,
+      nextImage,
+      nextGallery,
+      body.displayOrder !== undefined &&
+      Number.isFinite(Number(body.displayOrder))
+        ? Number(body.displayOrder)
+        : Number(existing.display_order ?? 100),
+      body.description !== undefined
+        ? sanitizeText(body.description, 4000)
+        : existing.description,
+      body.travelGuide !== undefined
+        ? sanitizeText(body.travelGuide, 3000)
+        : existing.travel_guide,
+      nextHighlights,
+      body.featuredOnHome !== undefined
+        ? Boolean(body.featuredOnHome)
+        : Boolean(existing.featured_on_home),
+      body.isPublished !== undefined
+        ? Boolean(body.isPublished)
+        : Boolean(existing.is_published),
+      body.seoTitle !== undefined
+        ? sanitizeText(body.seoTitle, 160)
+        : existing.seo_title,
+      body.seoDescription !== undefined
+        ? sanitizeText(body.seoDescription, 300)
+        : existing.seo_description,
+      now,
+      id,
+    ]
   );
 
   if (nextSlug !== String(existing.slug)) {
-    db.prepare(
-      `UPDATE hotels SET destination_slug = ? WHERE destination_id = ?`
-    ).run(nextSlug, id);
+    await db.execute(
+      `UPDATE public.hotels SET destination_slug = $1 WHERE destination_id = $2`,
+      [nextSlug, id]
+    );
   }
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "UPDATE_DESTINATION",
@@ -238,17 +292,21 @@ export async function DELETE(request: NextRequest) {
   if (!auth.ok) return auth.response;
 
   const id = sanitizeText(request.nextUrl.searchParams.get("id"), 80);
-  if (!id) {
-    return NextResponse.json({ error: "Destination id required" }, { status: 400 });
+  if (!isValidUuid(id)) {
+    return NextResponse.json(
+      { error: "Destination id required" },
+      { status: 400 }
+    );
   }
 
-  const db = getDb();
-  const existing = db
-    .prepare(`SELECT slug FROM destinations WHERE id = ?`)
-    .get(id) as { slug: string } | undefined;
-  db.prepare(`DELETE FROM destinations WHERE id = ?`).run(id);
+  const db = await getDb();
+  const existing = await db.queryOne<{ slug: string }>(
+    `SELECT slug FROM public.destinations WHERE id = $1`,
+    [id]
+  );
+  await db.execute(`DELETE FROM public.destinations WHERE id = $1`, [id]);
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "DELETE_DESTINATION",

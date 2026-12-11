@@ -50,78 +50,80 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const now = new Date();
   const nowIso = now.toISOString();
   const ua = getUserAgent(request);
 
-  const user = db
-    .prepare(
-      `
+  const user = await db.queryOne<{
+    id: string;
+    email: string;
+    full_name: string;
+    password_hash: string;
+    role_id: string;
+    is_active: boolean;
+    email_verified: boolean;
+    two_factor_enabled: boolean;
+    two_factor_secret: string | null;
+    failed_attempts: number;
+    locked_until: string | null;
+  }>(
+    `
       SELECT id, email, full_name, password_hash, role_id, is_active, email_verified,
              two_factor_enabled, two_factor_secret, failed_attempts, locked_until
-      FROM admin_users
-      WHERE email = ?
+      FROM public.admin_users
+      WHERE email = $1
       LIMIT 1
-    `
-    )
-    .get(email) as
-    | {
-        id: string;
-        email: string;
-        full_name: string;
-        password_hash: string;
-        role_id: string;
-        is_active: number;
-        email_verified: number;
-        two_factor_enabled: number;
-        two_factor_secret: string | null;
-        failed_attempts: number;
-        locked_until: string | null;
-      }
-    | undefined;
+    `,
+    [email]
+  );
 
-  const logAttempt = (
+  const logAttempt = async (
     success: boolean,
     suspicious: boolean,
     reason: string,
     adminId: string | null = null
   ) => {
-    db.prepare(
-      `INSERT INTO login_history (id, admin_id, email, success, suspicious, ip_address, user_agent, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      adminId,
-      email,
-      success ? 1 : 0,
-      suspicious ? 1 : 0,
-      ip,
-      ua,
-      reason,
-      nowIso
+    await db.execute(
+      `INSERT INTO public.login_history (id, admin_id, email, success, suspicious, ip_address, user_agent, reason, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        crypto.randomUUID(),
+        adminId,
+        email,
+        success,
+        suspicious,
+        ip,
+        ua,
+        reason,
+        nowIso,
+      ]
     );
   };
 
   if (!user) {
-    logAttempt(false, true, "Unknown admin email");
+    await logAttempt(false, true, "Unknown admin email");
     return NextResponse.json(
       { error: "Invalid email or password." },
       { status: 401 }
     );
   }
 
-  if (user.is_active !== 1) {
-    logAttempt(false, true, "Disabled account login attempt", user.id);
+  if (!user.is_active) {
+    await logAttempt(false, true, "Disabled account login attempt", user.id);
     return NextResponse.json(
       { error: "This administrator account has been deactivated." },
       { status: 403 }
     );
   }
 
-  if (user.locked_until && user.locked_until > nowIso) {
-    logAttempt(false, true, "Locked out brute-force attempt", user.id);
+  if (user.locked_until && new Date(user.locked_until).getTime() > now.getTime()) {
+    await logAttempt(false, true, "Locked out brute-force attempt", user.id);
     return NextResponse.json(
-      { error: "Account temporarily locked due to repeated failed logins. Try again later." },
+      {
+        error:
+          "Account temporarily locked due to repeated failed logins. Try again later.",
+      },
       { status: 423 }
     );
   }
@@ -132,15 +134,21 @@ export async function POST(request: NextRequest) {
       nextFails >= 5
         ? new Date(now.getTime() + 15 * 60 * 1000).toISOString()
         : null;
-    db.prepare(
-      `UPDATE admin_users SET failed_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?`
-    ).run(nextFails, lockUntil, nowIso, user.id);
+    await db.execute(
+      `UPDATE public.admin_users SET failed_attempts = $1, locked_until = $2, updated_at = $3 WHERE id = $4`,
+      [nextFails, lockUntil, nowIso, user.id]
+    );
 
     const isSuspicious = nextFails >= 3;
-    logAttempt(false, isSuspicious, `Invalid password (${nextFails} failed)`, user.id);
+    await logAttempt(
+      false,
+      isSuspicious,
+      `Invalid password (${nextFails} failed)`,
+      user.id
+    );
 
     if (isSuspicious) {
-      createNotification({
+      await createNotification({
         type: "suspicious_login",
         title: "Suspicious Admin Login Alert",
         message: `${nextFails} failed login attempts for ${email} from IP ${ip}.`,
@@ -158,7 +166,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  if (user.email_verified !== 1) {
+  if (!user.email_verified) {
     return NextResponse.json(
       { error: "Please verify your email address before signing in." },
       { status: 403 }
@@ -166,7 +174,7 @@ export async function POST(request: NextRequest) {
   }
 
   // Check 2FA if enabled
-  if (user.two_factor_enabled === 1 && user.two_factor_secret) {
+  if (user.two_factor_enabled && user.two_factor_secret) {
     if (!totpCode) {
       return NextResponse.json({
         requiresTwoFactor: true,
@@ -174,7 +182,7 @@ export async function POST(request: NextRequest) {
       });
     }
     if (!verifyTotpCode(user.two_factor_secret, totpCode)) {
-      logAttempt(false, true, "Invalid 2FA code", user.id);
+      await logAttempt(false, true, "Invalid 2FA code", user.id);
       return NextResponse.json(
         { error: "Invalid 6-digit two-factor code.", requiresTwoFactor: true },
         { status: 401 }
@@ -183,15 +191,16 @@ export async function POST(request: NextRequest) {
   }
 
   // Reset failed attempts & issue session
-  db.prepare(
-    `UPDATE admin_users SET failed_attempts = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?`
-  ).run(nowIso, nowIso, user.id);
+  await db.execute(
+    `UPDATE public.admin_users SET failed_attempts = 0, locked_until = NULL, last_login_at = $1, updated_at = $2 WHERE id = $3`,
+    [nowIso, nowIso, user.id]
+  );
 
   const rawToken = generateOpaqueToken();
-  const expiresAt = createAdminSession(user.id, rawToken, request);
-  logAttempt(true, false, "Authenticated successfully", user.id);
+  const expiresAt = await createAdminSession(user.id, rawToken, request);
+  await logAttempt(true, false, "Authenticated successfully", user.id);
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: user.id,
     adminEmail: user.email,
     action: "ADMIN_LOGIN",

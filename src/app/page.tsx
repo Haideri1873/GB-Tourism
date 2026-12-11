@@ -11,11 +11,14 @@ import {
 
 async function LiveHomeLoader() {
   await connection();
-  const cms = getLiveCmsSettings();
-  const liveDestinations = getLiveDestinations();
-  const liveHotels = getLiveHotels();
-  const liveTours = getLiveTours();
-  const liveTestimonials = getLiveTestimonials();
+  const [cms, liveDestinations, liveHotels, liveTours, liveTestimonials] =
+    await Promise.all([
+      getLiveCmsSettings(),
+      getLiveDestinations(),
+      getLiveHotels(),
+      getLiveTours(),
+      getLiveTestimonials(),
+    ]);
 
   return (
     <HomeClient

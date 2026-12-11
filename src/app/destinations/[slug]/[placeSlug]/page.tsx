@@ -24,7 +24,7 @@ async function PlaceDetailLoader({
     }
   }
 
-  const bundle = getLivePlaceDetail(slug, placeSlug, { includeDrafts });
+  const bundle = await getLivePlaceDetail(slug, placeSlug, { includeDrafts });
   if (!bundle) {
     notFound();
   }

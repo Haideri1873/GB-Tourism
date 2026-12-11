@@ -36,7 +36,7 @@ async function DestinationDetailLoader({
   await connection();
   const { slug } = await params;
   const query = await searchParams;
-  const bundle = getLiveDestinationBundle(slug);
+  const bundle = await getLiveDestinationBundle(slug);
 
   if (!bundle.destination) {
     notFound();

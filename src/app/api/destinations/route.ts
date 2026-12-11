@@ -11,7 +11,7 @@ export async function GET(req: NextRequest) {
   try {
     const slug = req.nextUrl.searchParams.get("slug");
     if (slug && slug.trim()) {
-      const bundle = getLiveDestinationBundle(slug.trim());
+      const bundle = await getLiveDestinationBundle(slug.trim());
       if (!bundle.destination) {
         return NextResponse.json(
           { error: "Destination not found." },
@@ -24,10 +24,11 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    const search = req.nextUrl.searchParams.get("search")?.trim().toLowerCase() ?? "";
+    const search =
+      req.nextUrl.searchParams.get("search")?.trim().toLowerCase() ?? "";
     const includePlaces = req.nextUrl.searchParams.get("includePlaces") === "1";
 
-    let destinations = getLiveDestinations({ includeUnpublished: false });
+    let destinations = await getLiveDestinations({ includeUnpublished: false });
     if (search) {
       destinations = destinations.filter(
         (d) =>
@@ -39,7 +40,7 @@ export async function GET(req: NextRequest) {
     }
 
     const places = includePlaces
-      ? getLivePlaces({ includeDrafts: false, search })
+      ? await getLivePlaces({ includeDrafts: false, search })
       : undefined;
 
     return NextResponse.json({

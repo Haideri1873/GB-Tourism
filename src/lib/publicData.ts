@@ -1,4 +1,4 @@
-import { getDb, DEFAULT_CMS_SETTINGS } from "./db";
+import { getDb, DEFAULT_CMS_SETTINGS, type PgDb } from "./db";
 import type {
   Destination,
   Hotel,
@@ -6,17 +6,25 @@ import type {
   TourPackage,
   Testimonial,
 } from "@/data/tourismData";
+import { isValidUuid } from "./security";
 
 export type CmsSettings = typeof DEFAULT_CMS_SETTINGS;
 
-export function getLiveCmsSettings(): CmsSettings {
-  const db = getDb();
-  const row = db
-    .prepare(`SELECT value_json FROM website_settings WHERE key = 'cms'`)
-    .get() as { value_json: string } | undefined;
+export async function getLiveCmsSettings(): Promise<CmsSettings> {
+  const db = await getDb();
+  const row = await db.queryOne<{ value_json: unknown }>(
+    `SELECT value_json FROM public.website_settings WHERE key = 'cms'`
+  );
   if (!row) return DEFAULT_CMS_SETTINGS;
   try {
-    return { ...DEFAULT_CMS_SETTINGS, ...JSON.parse(row.value_json) };
+    const parsed =
+      typeof row.value_json === "string"
+        ? JSON.parse(row.value_json)
+        : row.value_json;
+    return {
+      ...DEFAULT_CMS_SETTINGS,
+      ...(typeof parsed === "object" && parsed !== null ? parsed : {}),
+    };
   } catch {
     return DEFAULT_CMS_SETTINGS;
   }
@@ -39,25 +47,40 @@ export interface LiveTourPackage extends TourPackage {
   seoDescription: string | null;
 }
 
-export function getLiveTours(options?: { includeUnpublished?: boolean }): LiveTourPackage[] {
-  const db = getDb();
-  const where = options?.includeUnpublished ? "" : "WHERE is_published = 1";
-  const rows = db
-    .prepare(`SELECT * FROM tours ${where} ORDER BY featured_on_home DESC, created_at DESC`)
-    .all() as Record<string, unknown>[];
-
-  const itinStmt = db.prepare(
-    `SELECT day_number, title, summary FROM tour_itineraries WHERE tour_id = ? ORDER BY day_number ASC`
+export async function getLiveTours(options?: {
+  includeUnpublished?: boolean;
+}): Promise<LiveTourPackage[]> {
+  const db = await getDb();
+  const where = options?.includeUnpublished ? "" : "WHERE is_published = TRUE";
+  const rows = await db.query<Record<string, unknown>>(
+    `SELECT * FROM public.tours ${where} ORDER BY featured_on_home DESC, created_at DESC`
   );
 
+  if (rows.length === 0) return [];
+
+  const allItinRows = await db.query<{
+    tour_id: string;
+    day_number: number;
+    title: string;
+    summary: string;
+  }>(
+    `SELECT tour_id, day_number, title, summary FROM public.tour_itineraries ORDER BY day_number ASC`
+  );
+
+  const itinMap = new Map<
+    string,
+    { day: number; title: string; summary: string }[]
+  >();
+  for (const i of allItinRows) {
+    const list = itinMap.get(i.tour_id) ?? [];
+    list.push({ day: i.day_number, title: i.title, summary: i.summary });
+    itinMap.set(i.tour_id, list);
+  }
+
   return rows.map((r) => {
-    const itinRows = itinStmt.all(String(r.id)) as {
-      day_number: number;
-      title: string;
-      summary: string;
-    }[];
+    const id = String(r.id);
     return {
-      id: String(r.id),
+      id,
       slug: String(r.slug),
       title: String(r.title),
       duration: String(r.duration),
@@ -76,35 +99,36 @@ export function getLiveTours(options?: { includeUnpublished?: boolean }): LiveTo
       transportDetails: r.transport_details ? String(r.transport_details) : null,
       image: String(r.image || "/images/dest-hunza.jpg"),
       gallery: safeJsonArray(r.gallery_json),
-      featuredOnHome: Number(r.featured_on_home) === 1,
+      featuredOnHome: Boolean(r.featured_on_home),
       rating: Number(r.rating ?? 4.8),
       reviewsCount: Number(r.reviews_count ?? 0),
       viewCount: Number(r.view_count ?? 0),
       inclusions: safeJsonArray(r.inclusions_json),
       exclusions: safeJsonArray(r.exclusions_json),
       highlights: safeJsonArray(r.highlights_json),
-      itinerary: itinRows.map((i) => ({
-        day: i.day_number,
-        title: i.title,
-        summary: i.summary,
-      })),
+      itinerary: itinMap.get(id) ?? [],
       description: String(r.description || ""),
-      isPublished: Number(r.is_published) === 1,
+      isPublished: Boolean(r.is_published),
       seoTitle: r.seo_title ? String(r.seo_title) : null,
       seoDescription: r.seo_description ? String(r.seo_description) : null,
     };
   });
 }
 
-export function getLiveTourBySlug(slug: string): LiveTourPackage | null {
-  const all = getLiveTours({ includeUnpublished: false });
+export async function getLiveTourBySlug(
+  slug: string
+): Promise<LiveTourPackage | null> {
+  const all = await getLiveTours({ includeUnpublished: false });
   return all.find((t) => t.slug === slug) ?? null;
 }
 
-export function incrementTourView(slug: string) {
+export async function incrementTourView(slug: string): Promise<void> {
   try {
-    const db = getDb();
-    db.prepare(`UPDATE tours SET view_count = view_count + 1 WHERE slug = ?`).run(slug);
+    const db = await getDb();
+    await db.execute(
+      `UPDATE public.tours SET view_count = view_count + 1 WHERE slug = $1`,
+      [slug]
+    );
   } catch {
     // ignore non-critical counter failure
   }
@@ -221,36 +245,40 @@ function mapDestinationRow(
     displayOrder: Number(r.display_order ?? 100),
     placesCount,
     hotelsCount,
-    featuredOnHome: Number(r.featured_on_home) === 1,
+    featuredOnHome: Boolean(r.featured_on_home),
     rating: Number(r.rating ?? 4.8),
     highlights: safeJsonArray(r.highlights_json),
     description: String(r.description || ""),
     travelGuide: r.travel_guide ? String(r.travel_guide) : null,
     coordinates: String(r.coordinates || ""),
-    isPublished: Number(r.is_published) === 1,
+    isPublished: Boolean(r.is_published),
     seoTitle: r.seo_title ? String(r.seo_title) : null,
     seoDescription: r.seo_description ? String(r.seo_description) : null,
   };
 }
 
-export function getLiveDestinations(options?: {
+export async function getLiveDestinations(options?: {
   includeUnpublished?: boolean;
-}): LiveDestination[] {
-  const db = getDb();
-  const where = options?.includeUnpublished ? "" : "WHERE is_published = 1";
-  const rows = db
-    .prepare(
-      `SELECT * FROM destinations ${where} ORDER BY display_order ASC, featured_on_home DESC, name ASC`
-    )
-    .all() as Record<string, unknown>[];
+}): Promise<LiveDestination[]> {
+  const db = await getDb();
+  const where = options?.includeUnpublished ? "" : "WHERE is_published = TRUE";
+  const rows = await db.query<Record<string, unknown>>(
+    `SELECT * FROM public.destinations ${where} ORDER BY display_order ASC, featured_on_home DESC, name ASC`
+  );
 
   const placeCounts = new Map<string, number>();
   const placeHotelCounts = new Map<string, number>();
-  for (const pc of db
-    .prepare(
-      `SELECT destination_id, category, COUNT(*) AS cnt FROM places WHERE status = 'Published' GROUP BY destination_id, category`
-    )
-    .all() as { destination_id: string; category: string; cnt: number }[]) {
+  const pcRows = await db.query<{
+    destination_id: string;
+    category: string;
+    cnt: number;
+  }>(
+    `SELECT destination_id, category, COUNT(*)::int AS cnt
+     FROM public.places
+     WHERE status = 'Published'
+     GROUP BY destination_id, category`
+  );
+  for (const pc of pcRows) {
     placeCounts.set(
       pc.destination_id,
       (placeCounts.get(pc.destination_id) ?? 0) + Number(pc.cnt)
@@ -263,11 +291,12 @@ export function getLiveDestinations(options?: {
     }
   }
 
-  const hotelRows = db
-    .prepare(
-      `SELECT destination_id, destination_slug FROM hotels WHERE is_published = 1`
-    )
-    .all() as { destination_id: string | null; destination_slug: string | null }[];
+  const hotelRows = await db.query<{
+    destination_id: string | null;
+    destination_slug: string | null;
+  }>(
+    `SELECT destination_id, destination_slug FROM public.hotels WHERE is_published = TRUE`
+  );
 
   return rows.map((r) => {
     const id = String(r.id);
@@ -275,19 +304,22 @@ export function getLiveDestinations(options?: {
     const directHotels = hotelRows.filter(
       (h) =>
         h.destination_id === id ||
-        (!h.destination_id && (h.destination_slug || "").toLowerCase() === slug.toLowerCase())
+        (!h.destination_id &&
+          (h.destination_slug || "").toLowerCase() === slug.toLowerCase())
     ).length;
     const totalHotels = directHotels + (placeHotelCounts.get(id) ?? 0);
     return mapDestinationRow(r, placeCounts.get(id) ?? 0, totalHotels);
   });
 }
 
-export function getLiveHotels(options?: { includeUnpublished?: boolean }): LiveHotel[] {
-  const db = getDb();
-  const where = options?.includeUnpublished ? "" : "WHERE is_published = 1";
-  const rows = db
-    .prepare(`SELECT * FROM hotels ${where} ORDER BY featured_on_home DESC, rating DESC`)
-    .all() as Record<string, unknown>[];
+export async function getLiveHotels(options?: {
+  includeUnpublished?: boolean;
+}): Promise<LiveHotel[]> {
+  const db = await getDb();
+  const where = options?.includeUnpublished ? "" : "WHERE is_published = TRUE";
+  const rows = await db.query<Record<string, unknown>>(
+    `SELECT * FROM public.hotels ${where} ORDER BY featured_on_home DESC, rating DESC`
+  );
 
   return rows.map((r) => ({
     id: String(r.id),
@@ -301,12 +333,12 @@ export function getLiveHotels(options?: { includeUnpublished?: boolean }): LiveH
     pricePerNight: Number(r.price_per_night ?? 0),
     badge: String(r.badge || "VERIFIED STAY"),
     image: String(r.image || "/images/hotel-mountain-pearl.jpg"),
-    featuredOnHome: Number(r.featured_on_home) === 1,
+    featuredOnHome: Boolean(r.featured_on_home),
     amenities: safeJsonArray(r.amenities_json),
     roomTypes: safeJsonRoomTypes(r.room_types_json),
     description: String(r.description || ""),
     address: String(r.address || ""),
-    isPublished: Number(r.is_published) === 1,
+    isPublished: Boolean(r.is_published),
   }));
 }
 
@@ -353,22 +385,25 @@ function mapPlaceRow(
     amenities: safeJsonArray(r.amenities_json),
     activities: safeJsonArray(r.activities_json),
     pricePerNight: r.price_per_night != null ? Number(r.price_per_night) : null,
-    isFeatured: Number(r.is_featured) === 1,
+    isFeatured: Boolean(r.is_featured),
     status: String(r.status || "Published") === "Draft" ? "Draft" : "Published",
     createdAt: String(r.created_at || ""),
     updatedAt: String(r.updated_at || ""),
   };
 }
 
-function loadPlaceRelations(db: ReturnType<typeof getDb>) {
+async function loadPlaceRelations(db: PgDb) {
   const imagesMap = new Map<string, LivePlaceImage[]>();
   const sectionsMap = new Map<string, LivePlaceContentSection[]>();
 
-  const imgRows = db
-    .prepare(
-      `SELECT * FROM place_images ORDER BY display_order ASC, created_at ASC`
-    )
-    .all() as Record<string, unknown>[];
+  const [imgRows, secRows] = await Promise.all([
+    db.query<Record<string, unknown>>(
+      `SELECT * FROM public.place_images ORDER BY display_order ASC, created_at ASC`
+    ),
+    db.query<Record<string, unknown>>(
+      `SELECT * FROM public.place_content_sections ORDER BY section_order ASC, created_at ASC`
+    ),
+  ]);
 
   for (const row of imgRows) {
     const placeId = String(row.place_id);
@@ -380,18 +415,12 @@ function loadPlaceRelations(db: ReturnType<typeof getDb>) {
       thumbnailUrl: String(row.thumbnail_url || row.image_url),
       caption: String(row.caption || ""),
       altText: String(row.alt_text || ""),
-      isCover: Number(row.is_cover) === 1,
+      isCover: Boolean(row.is_cover),
       displayOrder: Number(row.display_order ?? 0),
       createdAt: String(row.created_at || ""),
     });
     imagesMap.set(placeId, arr);
   }
-
-  const secRows = db
-    .prepare(
-      `SELECT * FROM place_content_sections ORDER BY section_order ASC, created_at ASC`
-    )
-    .all() as Record<string, unknown>[];
 
   for (const row of secRows) {
     const placeId = String(row.place_id);
@@ -413,76 +442,80 @@ function loadPlaceRelations(db: ReturnType<typeof getDb>) {
   return { imagesMap, sectionsMap };
 }
 
-export function getLivePlaces(options?: {
+export async function getLivePlaces(options?: {
   destinationId?: string;
   destinationSlug?: string;
   category?: string;
   includeDrafts?: boolean;
   search?: string;
-}): LivePlace[] {
-  const db = getDb();
+}): Promise<LivePlace[]> {
+  const db = await getDb();
   const clauses: string[] = [];
-  const params: string[] = [];
+  const params: unknown[] = [];
+  let idx = 1;
 
   if (!options?.includeDrafts) {
     clauses.push(`p.status = 'Published'`);
   }
   if (options?.destinationId && options.destinationId !== "all") {
-    clauses.push(`p.destination_id = ?`);
+    if (!isValidUuid(options.destinationId)) return [];
+    clauses.push(`p.destination_id = $${idx++}`);
     params.push(options.destinationId);
   }
   if (options?.destinationSlug && options.destinationSlug !== "all") {
-    clauses.push(`LOWER(d.slug) = LOWER(?)`);
+    clauses.push(`LOWER(d.slug) = LOWER($${idx++})`);
     params.push(options.destinationSlug);
   }
   if (options?.category && options.category !== "all") {
-    clauses.push(`p.category = ?`);
+    clauses.push(`p.category = $${idx++}`);
     params.push(options.category);
   }
   if (options?.search && options.search.trim()) {
-    const q = `%${options.search.trim().toLowerCase()}%`;
+    const q = `%${options.search.trim()}%`;
     clauses.push(
-      `(LOWER(p.name) LIKE ? OR LOWER(COALESCE(p.short_intro, '')) LIKE ? OR LOWER(p.description) LIKE ? OR LOWER(COALESCE(p.address, '')) LIKE ?)`
+      `(p.name ILIKE $${idx} OR COALESCE(p.short_intro, '') ILIKE $${idx} OR p.description ILIKE $${idx} OR COALESCE(p.address, '') ILIKE $${idx})`
     );
-    params.push(q, q, q, q);
+    idx += 1;
+    params.push(q);
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  const rows = db
-    .prepare(
-      `SELECT p.*, d.name AS destination_name, d.slug AS destination_slug, d.image AS destination_image
-       FROM places p
-       INNER JOIN destinations d ON d.id = p.destination_id
-       ${where}
-       ORDER BY p.is_featured DESC, p.created_at DESC, p.name ASC`
-    )
-    .all(...params) as Record<string, unknown>[];
+  const rows = await db.query<Record<string, unknown>>(
+    `SELECT p.*, d.name AS destination_name, d.slug AS destination_slug, d.image AS destination_image
+     FROM public.places p
+     INNER JOIN public.destinations d ON d.id = p.destination_id
+     ${where}
+     ORDER BY p.is_featured DESC, p.created_at DESC, p.name ASC`,
+    params
+  );
 
-  const { imagesMap, sectionsMap } = loadPlaceRelations(db);
+  const { imagesMap, sectionsMap } = await loadPlaceRelations(db);
   return rows.map((r) => mapPlaceRow(r, imagesMap, sectionsMap));
 }
 
-export function getLivePlaceById(placeId: string): LivePlace | null {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT p.*, d.name AS destination_name, d.slug AS destination_slug, d.image AS destination_image
-       FROM places p
-       INNER JOIN destinations d ON d.id = p.destination_id
-       WHERE p.id = ?`
-    )
-    .get(placeId) as Record<string, unknown> | undefined;
+export async function getLivePlaceById(
+  placeId: string
+): Promise<LivePlace | null> {
+  if (!isValidUuid(placeId)) return null;
+  const db = await getDb();
+  const row = await db.queryOne<Record<string, unknown>>(
+    `SELECT p.*, d.name AS destination_name, d.slug AS destination_slug, d.image AS destination_image
+     FROM public.places p
+     INNER JOIN public.destinations d ON d.id = p.destination_id
+     WHERE p.id = $1`,
+    [placeId]
+  );
   if (!row) return null;
-  const { imagesMap, sectionsMap } = loadPlaceRelations(db);
+  const { imagesMap, sectionsMap } = await loadPlaceRelations(db);
   return mapPlaceRow(row, imagesMap, sectionsMap);
 }
 
-export function getLivePlaceDetail(
+export async function getLivePlaceDetail(
   destinationSlug: string,
   placeSlug: string,
   options?: { includeDrafts?: boolean }
 ) {
-  const destinations = getLiveDestinations({
+  const destinations = await getLiveDestinations({
     includeUnpublished: Boolean(options?.includeDrafts),
   });
   const destination =
@@ -494,7 +527,7 @@ export function getLivePlaceDetail(
     return null;
   }
 
-  const placesInDest = getLivePlaces({
+  const placesInDest = await getLivePlaces({
     destinationId: destination.id,
     includeDrafts: Boolean(options?.includeDrafts),
   });
@@ -503,7 +536,8 @@ export function getLivePlaceDetail(
   const place =
     placesInDest.find((p) => p.slug.toLowerCase() === targetLower) ??
     placesInDest.find(
-      (p) => p.slug.toLowerCase() === `${targetLower}-${destination.slug.toLowerCase()}`
+      (p) =>
+        p.slug.toLowerCase() === `${targetLower}-${destination.slug.toLowerCase()}`
     ) ??
     null;
 
@@ -519,14 +553,19 @@ export function getLivePlaceDetail(
     .slice(0, 4);
   const relatedPlaces = publishedSiblings.slice(0, 6);
 
-  const hotels = getLiveHotels({ includeUnpublished: false }).filter(
+  const [allHotels, allTours] = await Promise.all([
+    getLiveHotels({ includeUnpublished: false }),
+    getLiveTours({ includeUnpublished: false }),
+  ]);
+
+  const hotels = allHotels.filter(
     (h) =>
       h.destinationId === destination.id ||
       (!h.destinationId &&
         h.destinationSlug.toLowerCase() === destination.slug.toLowerCase())
   );
 
-  const tours = getLiveTours({ includeUnpublished: false }).filter(
+  const tours = allTours.filter(
     (t) =>
       t.destinationSlug.toLowerCase() === destination.slug.toLowerCase() ||
       t.destination.toLowerCase().includes(destination.name.toLowerCase())
@@ -542,8 +581,10 @@ export function getLivePlaceDetail(
   };
 }
 
-export function getLiveDestinationBundle(slugOrId: string) {
-  const allDestinations = getLiveDestinations({ includeUnpublished: false });
+export async function getLiveDestinationBundle(slugOrId: string) {
+  const allDestinations = await getLiveDestinations({
+    includeUnpublished: false,
+  });
   const destination =
     allDestinations.find(
       (d) =>
@@ -561,12 +602,12 @@ export function getLiveDestinationBundle(slugOrId: string) {
     };
   }
 
-  const places = getLivePlaces({
-    destinationId: destination.id,
-    includeDrafts: false,
-  });
+  const [places, allHotels, allTours] = await Promise.all([
+    getLivePlaces({ destinationId: destination.id, includeDrafts: false }),
+    getLiveHotels({ includeUnpublished: false }),
+    getLiveTours({ includeUnpublished: false }),
+  ]);
 
-  const allHotels = getLiveHotels({ includeUnpublished: false });
   const hotels = allHotels.filter(
     (h) =>
       h.destinationId === destination.id ||
@@ -574,7 +615,6 @@ export function getLiveDestinationBundle(slugOrId: string) {
         h.destinationSlug.toLowerCase() === destination.slug.toLowerCase())
   );
 
-  const allTours = getLiveTours({ includeUnpublished: false });
   const destNameLower = destination.name.toLowerCase();
   const destSlugLower = destination.slug.toLowerCase();
   const tours = allTours.filter(
@@ -596,13 +636,11 @@ export function getLiveDestinationBundle(slugOrId: string) {
   };
 }
 
-export function getLiveTestimonials(): Testimonial[] {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT * FROM reviews WHERE status = 'Approved' ORDER BY featured_testimonial DESC, created_at DESC`
-    )
-    .all() as Record<string, unknown>[];
+export async function getLiveTestimonials(): Promise<Testimonial[]> {
+  const db = await getDb();
+  const rows = await db.query<Record<string, unknown>>(
+    `SELECT * FROM public.reviews WHERE status = 'Approved' ORDER BY featured_testimonial DESC, created_at DESC`
+  );
 
   return rows.map((r) => {
     const name = String(r.customer_name || "Traveler");
@@ -645,20 +683,21 @@ export interface LiveBlogPost {
   createdAt: string;
 }
 
-export function getLiveBlogPosts(options?: {
+export async function getLiveBlogPosts(options?: {
   includeDrafts?: boolean;
-}): LiveBlogPost[] {
-  const db = getDb();
+}): Promise<LiveBlogPost[]> {
+  const db = await getDb();
   const nowIso = new Date().toISOString();
-  const where = options?.includeDrafts
-    ? ""
-    : `WHERE (status = 'Published' OR (status = 'Scheduled' AND published_at IS NOT NULL AND published_at <= ?))`;
-  const stmt = db.prepare(
-    `SELECT * FROM blog_posts ${where} ORDER BY COALESCE(published_at, created_at) DESC`
-  );
-  const rows = (
-    options?.includeDrafts ? stmt.all() : stmt.all(nowIso)
-  ) as Record<string, unknown>[];
+  const rows = options?.includeDrafts
+    ? await db.query<Record<string, unknown>>(
+        `SELECT * FROM public.blog_posts ORDER BY COALESCE(published_at, created_at) DESC`
+      )
+    : await db.query<Record<string, unknown>>(
+        `SELECT * FROM public.blog_posts
+         WHERE (status = 'Published' OR (status = 'Scheduled' AND published_at IS NOT NULL AND published_at <= $1))
+         ORDER BY COALESCE(published_at, created_at) DESC`,
+        [nowIso]
+      );
 
   return rows.map((r) => ({
     id: String(r.id),
@@ -679,6 +718,7 @@ export function getLiveBlogPosts(options?: {
 }
 
 function safeJsonArray(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.map(String);
   if (typeof raw !== "string") return [];
   try {
     const parsed = JSON.parse(raw);
@@ -689,6 +729,7 @@ function safeJsonArray(raw: unknown): string[] {
 }
 
 function safeJsonRoomTypes(raw: unknown): HotelRoomType[] {
+  if (Array.isArray(raw)) return raw as HotelRoomType[];
   if (typeof raw !== "string") return [];
   try {
     const parsed = JSON.parse(raw);

@@ -7,7 +7,7 @@ import { PageHero } from "@/components/PageHero";
 
 async function BlogListLoader() {
   await connection();
-  const posts = getLiveBlogPosts({ includeDrafts: false });
+  const posts = await getLiveBlogPosts({ includeDrafts: false });
 
   return (
     <div className="bg-[#f7f9f7] pb-20">

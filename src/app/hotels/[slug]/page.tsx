@@ -16,7 +16,7 @@ async function HotelDetailLoader({
 }) {
   await connection();
   const { slug } = await params;
-  const liveHotels = getLiveHotels({ includeUnpublished: false });
+  const liveHotels = await getLiveHotels({ includeUnpublished: false });
   const hotel = liveHotels.find((h) => h.slug === slug);
   if (!hotel) notFound();
 

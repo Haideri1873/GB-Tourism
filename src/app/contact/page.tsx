@@ -5,7 +5,7 @@ import { getLiveCmsSettings } from "@/lib/publicData";
 
 async function LiveContactLoader() {
   await connection();
-  const cms = getLiveCmsSettings();
+  const cms = await getLiveCmsSettings();
   return <ContactClient cms={cms} />;
 }
 

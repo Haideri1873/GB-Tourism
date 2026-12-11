@@ -50,39 +50,60 @@ export async function POST(request: NextRequest) {
       obj.client_reference_id || obj.metadata?.reference_code,
       60
     );
-    const db = getDb();
+    const db = await getDb();
     const now = new Date().toISOString();
 
     if (event.type === "checkout.session.completed" && refCode) {
-      const booking = db
-        .prepare(
-          `SELECT b.id, b.item_title, b.total_price, c.full_name as customer_name, c.email as customer_email, p.transaction_ref
-           FROM bookings b
-           JOIN customers c ON c.id = b.customer_id
-           LEFT JOIN payments p ON p.booking_id = b.id
-           WHERE b.reference_code = ?`
-        )
-        .get(refCode) as
-        | { id: string; item_title: string; total_price: number; customer_name: string; customer_email: string; transaction_ref: string | null }
-        | undefined;
+      const booking = await db.queryOne<{
+        id: string;
+        item_title: string;
+        total_price: number;
+        customer_name: string;
+        customer_email: string;
+        transaction_ref: string | null;
+      }>(
+        `SELECT b.id, b.item_title, b.total_price, c.full_name AS customer_name, c.email AS customer_email, p.transaction_ref
+         FROM public.bookings b
+         JOIN public.customers c ON c.id = b.customer_id
+         LEFT JOIN public.payments p ON p.booking_id = b.id
+         WHERE b.reference_code = $1`,
+        [refCode]
+      );
       if (!booking) {
-        return NextResponse.json({ error: "Booking not found" }, { status: 404 });
+        return NextResponse.json(
+          { error: "Booking not found" },
+          { status: 404 }
+        );
       }
 
-      db.prepare(
-        `UPDATE bookings SET payment_status = 'Paid', booking_status = CASE WHEN booking_status = 'Pending' THEN 'Confirmed' ELSE booking_status END, updated_at = ? WHERE id = ?`
-      ).run(now, booking.id);
-
-      db.prepare(
-        `UPDATE payments SET payment_status = 'Paid', verification_status = 'Verified', gateway_provider = 'Stripe', gateway_session_id = COALESCE(NULLIF(?, ''), gateway_session_id), transaction_ref = COALESCE(NULLIF(?, ''), transaction_ref), webhook_verified = 1, paid_at = ? WHERE booking_id = ?`
-      ).run(
-        sanitizeText(obj.id, 120),
-        sanitizeText(obj.payment_intent, 120),
-        now,
-        booking.id
+      await db.execute(
+        `UPDATE public.bookings
+         SET payment_status = 'Paid',
+             booking_status = CASE WHEN booking_status = 'Pending' THEN 'Confirmed' ELSE booking_status END,
+             updated_at = $1
+         WHERE id = $2`,
+        [now, booking.id]
       );
 
-      createNotification({
+      await db.execute(
+        `UPDATE public.payments
+         SET payment_status = 'Paid',
+             verification_status = 'Verified',
+             gateway_provider = 'Stripe',
+             gateway_session_id = COALESCE(NULLIF($1, ''), gateway_session_id),
+             transaction_ref = COALESCE(NULLIF($2, ''), transaction_ref),
+             webhook_verified = TRUE,
+             paid_at = $3
+         WHERE booking_id = $4`,
+        [
+          sanitizeText(obj.id, 120),
+          sanitizeText(obj.payment_intent, 120),
+          now,
+          booking.id,
+        ]
+      );
+
+      await createNotification({
         type: "payment_success",
         title: "Stripe Webhook Verified",
         message: `Booking ${refCode} (${booking.item_title}) paid via Stripe.`,
@@ -93,7 +114,10 @@ export async function POST(request: NextRequest) {
           to: booking.customer_email,
           customerName: booking.customer_name || "Traveler",
           referenceCode: refCode,
-          transactionRef: sanitizeText(obj.payment_intent, 120) || booking.transaction_ref || refCode,
+          transactionRef:
+            sanitizeText(obj.payment_intent, 120) ||
+            booking.transaction_ref ||
+            refCode,
           itemTitle: booking.item_title,
           amount: booking.total_price,
           paymentMethod: "Online Card (Stripe)",
@@ -101,7 +125,7 @@ export async function POST(request: NextRequest) {
           receiptUrl: `${request.nextUrl.origin}/checkout/${encodeURIComponent(refCode)}`,
         });
       }
-      recordAuditLog({
+      await recordAuditLog({
         action: "STRIPE_WEBHOOK_PAID",
         resourceType: "payment",
         resourceId: booking.id,
@@ -111,24 +135,27 @@ export async function POST(request: NextRequest) {
     } else if (event.type === "charge.refunded") {
       const paymentIntent = sanitizeText(obj.payment_intent, 120);
       if (paymentIntent || refCode) {
-        const payRow = (refCode
-          ? db
-              .prepare(
-                `SELECT p.id, p.booking_id FROM payments p JOIN bookings b ON b.id = p.booking_id WHERE b.reference_code = ?`
-              )
-              .get(refCode)
-          : db
-              .prepare(`SELECT id, booking_id FROM payments WHERE transaction_ref = ?`)
-              .get(paymentIntent)) as
-          | { id: string; booking_id: string }
-          | undefined;
+        const payRow = refCode
+          ? await db.queryOne<{ id: string; booking_id: string }>(
+              `SELECT p.id, p.booking_id
+               FROM public.payments p
+               JOIN public.bookings b ON b.id = p.booking_id
+               WHERE b.reference_code = $1`,
+              [refCode]
+            )
+          : await db.queryOne<{ id: string; booking_id: string }>(
+              `SELECT id, booking_id FROM public.payments WHERE transaction_ref = $1`,
+              [paymentIntent]
+            );
         if (payRow) {
-          db.prepare(
-            `UPDATE payments SET payment_status = 'Refunded', refund_status = 'Processed', webhook_verified = 1 WHERE id = ?`
-          ).run(payRow.id);
-          db.prepare(
-            `UPDATE bookings SET payment_status = 'Refunded', updated_at = ? WHERE id = ?`
-          ).run(now, payRow.booking_id);
+          await db.execute(
+            `UPDATE public.payments SET payment_status = 'Refunded', refund_status = 'Processed', webhook_verified = TRUE WHERE id = $1`,
+            [payRow.id]
+          );
+          await db.execute(
+            `UPDATE public.bookings SET payment_status = 'Refunded', updated_at = $1 WHERE id = $2`,
+            [now, payRow.booking_id]
+          );
         }
       }
     }
@@ -178,43 +205,53 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const db = getDb();
-  const booking = db
-    .prepare(
-      `SELECT b.id, b.item_title, b.total_price, c.full_name as customer_name, c.email as customer_email, p.transaction_ref
-       FROM bookings b
-       JOIN customers c ON c.id = b.customer_id
-       LEFT JOIN payments p ON p.booking_id = b.id
-       WHERE b.reference_code = ?`
-    )
-    .get(bookingRef) as
-    | { id: string; item_title: string; total_price: number; customer_name: string; customer_email: string; transaction_ref: string | null }
-    | undefined;
+  const db = await getDb();
+  const booking = await db.queryOne<{
+    id: string;
+    item_title: string;
+    total_price: number;
+    customer_name: string;
+    customer_email: string;
+    transaction_ref: string | null;
+  }>(
+    `SELECT b.id, b.item_title, b.total_price, c.full_name AS customer_name, c.email AS customer_email, p.transaction_ref
+     FROM public.bookings b
+     JOIN public.customers c ON c.id = b.customer_id
+     LEFT JOIN public.payments p ON p.booking_id = b.id
+     WHERE b.reference_code = $1`,
+    [bookingRef]
+  );
 
   if (!booking) {
     return NextResponse.json({ error: "Booking not found" }, { status: 404 });
   }
 
   const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE bookings SET payment_status = ?, booking_status = CASE WHEN ? = 'Paid' AND booking_status = 'Pending' THEN 'Confirmed' ELSE booking_status END, updated_at = ? WHERE id = ?`
-  ).run(status, status, now, booking.id);
+  await db.execute(
+    `UPDATE public.bookings
+     SET payment_status = $1,
+         booking_status = CASE WHEN $2 = 'Paid' AND booking_status = 'Pending' THEN 'Confirmed' ELSE booking_status END,
+         updated_at = $3
+     WHERE id = $4`,
+    [status, status, now, booking.id]
+  );
 
-  db.prepare(
+  await db.execute(
     `
-    UPDATE payments
-    SET payment_status = ?,
-        verification_status = CASE WHEN ? = 'Paid' THEN 'Verified' ELSE verification_status END,
-        transaction_ref = COALESCE(NULLIF(?, ''), transaction_ref),
-        gateway_provider = ?,
-        webhook_verified = 1,
-        paid_at = CASE WHEN ? = 'Paid' THEN ? ELSE paid_at END
-    WHERE booking_id = ?
-  `
-  ).run(status, status, transactionRef, provider, status, now, booking.id);
+    UPDATE public.payments
+    SET payment_status = $1,
+        verification_status = CASE WHEN $2 = 'Paid' THEN 'Verified' ELSE verification_status END,
+        transaction_ref = COALESCE(NULLIF($3, ''), transaction_ref),
+        gateway_provider = $4,
+        webhook_verified = TRUE,
+        paid_at = CASE WHEN $5 = 'Paid' THEN $6 ELSE paid_at END
+    WHERE booking_id = $7
+  `,
+    [status, status, transactionRef, provider, status, now, booking.id]
+  );
 
   if (status === "Paid") {
-    createNotification({
+    await createNotification({
       type: "payment_success",
       title: "Webhook Payment Verified",
       message: `Booking ${bookingRef} (${booking.item_title}) marked Paid via ${provider}.`,
@@ -235,7 +272,7 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  recordAuditLog({
+  await recordAuditLog({
     action: "WEBHOOK_PAYMENT_UPDATE",
     resourceType: "payment",
     resourceId: booking.id,

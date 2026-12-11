@@ -42,33 +42,35 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
 
-  db.prepare(
+  await db.execute(
     `
-    INSERT INTO inquiries (
+    INSERT INTO public.inquiries (
       id, inquiry_type, full_name, email, phone, valley, property_name,
       subject, message, is_read, reply_status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Open', ?)
-  `
-  ).run(
-    id,
-    inquiryType,
-    fullName,
-    email,
-    phone || null,
-    valley,
-    propertyName || null,
-    subject,
-    message,
-    now
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, FALSE, 'Open', $10)
+  `,
+    [
+      id,
+      inquiryType,
+      fullName,
+      email,
+      phone || null,
+      valley,
+      propertyName || null,
+      subject,
+      message,
+      now,
+    ]
   );
 
-  createNotification({
+  await createNotification({
     type: "new_inquiry",
-    title: inquiryType === "partner" ? "New Partner Inquiry" : "New Contact Inquiry",
+    title:
+      inquiryType === "partner" ? "New Partner Inquiry" : "New Contact Inquiry",
     message: `${fullName} (${email}) sent: ${subject}`,
     link: "/admin?tab=inquiries",
   });

@@ -12,7 +12,7 @@ async function BlogPostLoader({
 }) {
   await connection();
   const { slug } = await params;
-  const posts = getLiveBlogPosts({ includeDrafts: false });
+  const posts = await getLiveBlogPosts({ includeDrafts: false });
   const post = posts.find((p) => p.slug === slug);
   if (!post) notFound();
 

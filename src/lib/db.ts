@@ -1,7 +1,5 @@
-import fs from "node:fs";
-import path from "node:path";
 import crypto from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import { Pool, types, type PoolClient, type QueryResultRow } from "pg";
 import {
   destinations as staticDestinations,
   hotels as staticHotels,
@@ -9,8 +7,24 @@ import {
   testimonials as staticTestimonials,
 } from "@/data/tourismData";
 
-const DATA_DIR = path.join(process.cwd(), "data");
-const DB_PATH = path.join(DATA_DIR, "exploregb.db");
+// Normalize PostgreSQL wire types to match expected JS primitives across the app
+let typesConfigured = false;
+function configurePgTypes() {
+  if (typesConfigured) return;
+  typesConfigured = true;
+  // TIMESTAMPTZ -> ISO string
+  types.setTypeParser(1184, (val: string) => new Date(val).toISOString());
+  // TIMESTAMP -> ISO string
+  types.setTypeParser(1114, (val: string) =>
+    new Date(val.endsWith("Z") ? val : `${val}Z`).toISOString()
+  );
+  // DATE -> YYYY-MM-DD string
+  types.setTypeParser(1082, (val: string) => val);
+  // NUMERIC / DECIMAL -> number
+  types.setTypeParser(1700, (val: string) => Number.parseFloat(val));
+  // INT8 / BIGINT (e.g. COUNT(*), SUM()) -> number
+  types.setTypeParser(20, (val: string) => Number(val));
+}
 
 export const DEFAULT_CMS_SETTINGS = {
   siteName: "ExploreGB",
@@ -91,7 +105,7 @@ export const DEFAULT_CMS_SETTINGS = {
     metaDescription:
       "Explore Gilgit-Baltistan destinations, book trusted mountain hotels, and find tour packages across Skardu, Hunza, Khaplu, Gilgit, Passu, and Astore.",
     ogImage: "/images/hero-gb.jpg",
-    canonicalBase: "http://localhost:3123",
+    canonicalBase: "https://exploregb.pk",
     robotsAllowAll: true,
   },
 };
@@ -116,87 +130,196 @@ export const DEFAULT_PAYMENT_GATEWAY_SETTINGS = {
   taxPercent: 0,
 };
 
-function ensureColumn(
-  db: DatabaseSync,
-  table: string,
-  column: string,
-  definition: string
-) {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as {
-    name: string;
-  }[];
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
-  }
+const STATIC_PUBLIC_IMAGES = [
+  { file: "avatar-sarah.jpg", mime: "image/jpeg" },
+  { file: "dest-astore.jpg", mime: "image/jpeg" },
+  { file: "dest-fairy-meadows.jpg", mime: "image/jpeg" },
+  { file: "dest-gilgit.jpg", mime: "image/jpeg" },
+  { file: "dest-hunza.jpg", mime: "image/jpeg" },
+  { file: "dest-khaplu.jpg", mime: "image/jpeg" },
+  { file: "dest-passu.jpg", mime: "image/jpeg" },
+  { file: "dest-skardu.jpg", mime: "image/jpeg" },
+  { file: "hero-gb.jpg", mime: "image/jpeg" },
+  { file: "hotel-gilgit-grand.jpg", mime: "image/jpeg" },
+  { file: "hotel-hunza-horizon.jpg", mime: "image/jpeg" },
+  { file: "hotel-lake-view.jpg", mime: "image/jpeg" },
+  { file: "hotel-mountain-pearl.jpg", mime: "image/jpeg" },
+  { file: "testimonial-fort.jpg", mime: "image/jpeg" },
+];
+
+export interface PgDb {
+  query<T extends QueryResultRow = Record<string, unknown>>(
+    sql: string,
+    params?: unknown[]
+  ): Promise<T[]>;
+  queryOne<T extends QueryResultRow = Record<string, unknown>>(
+    sql: string,
+    params?: unknown[]
+  ): Promise<T | undefined>;
+  execute(sql: string, params?: unknown[]): Promise<{ rowCount: number }>;
+  withTransaction<T>(fn: (tx: PgDb) => Promise<T>): Promise<T>;
 }
 
-function initSchema(db: DatabaseSync) {
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
+function createClientWrapper(runner: Pool | PoolClient, rootPool: Pool): PgDb {
+  const db: PgDb = {
+    async query<T extends QueryResultRow = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = []
+    ): Promise<T[]> {
+      const res = await runner.query<T>(sql, params);
+      return res.rows;
+    },
+    async queryOne<T extends QueryResultRow = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = []
+    ): Promise<T | undefined> {
+      const res = await runner.query<T>(sql, params);
+      return res.rows[0];
+    },
+    async execute(sql: string, params: unknown[] = []): Promise<{ rowCount: number }> {
+      const res = await runner.query(sql, params);
+      return { rowCount: res.rowCount ?? 0 };
+    },
+    async withTransaction<T>(fn: (tx: PgDb) => Promise<T>): Promise<T> {
+      if (runner !== rootPool) {
+        return fn(db);
+      }
+      const client = await rootPool.connect();
+      try {
+        await client.query("BEGIN");
+        const txWrapper = createClientWrapper(client, rootPool);
+        const result = await fn(txWrapper);
+        await client.query("COMMIT");
+        return result;
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+  };
+  return db;
+}
 
-    CREATE TABLE IF NOT EXISTS roles (
+function buildPoolConfig(rawUrl: string) {
+  let cleaned = rawUrl.trim();
+  const isLocal =
+    cleaned.includes("localhost") || cleaned.includes("127.0.0.1");
+  let useSsl = !isLocal;
+
+  try {
+    const parsed = new URL(cleaned);
+    const sslMode = parsed.searchParams.get("sslmode");
+    if (sslMode === "disable") useSsl = false;
+    parsed.searchParams.delete("sslmode");
+    cleaned = parsed.toString();
+  } catch {
+    // retain raw URL if URL constructor cannot parse
+  }
+
+  return {
+    connectionString: cleaned,
+    max: 5,
+    idleTimeoutMillis: 20_000,
+    connectionTimeoutMillis: 10_000,
+    ssl: useSsl ? { rejectUnauthorized: false } : false,
+  };
+}
+
+async function ensureSchema(db: PgDb): Promise<void> {
+  const check = await db.queryOne<{ places_tbl: string | null }>(
+    `SELECT to_regclass('public.places')::text AS places_tbl`
+  );
+  if (check?.places_tbl) {
+    // Reconcile optional columns added in later migrations if user ran an earlier schema.sql
+    await db.execute(
+      `ALTER TABLE public.destinations ADD COLUMN IF NOT EXISTS short_intro TEXT`
+    );
+    await db.execute(
+      `ALTER TABLE public.destinations ADD COLUMN IF NOT EXISTS gallery_json JSONB NOT NULL DEFAULT '[]'::jsonb`
+    );
+    await db.execute(
+      `ALTER TABLE public.destinations ADD COLUMN IF NOT EXISTS display_order INTEGER NOT NULL DEFAULT 100`
+    );
+    await db.execute(
+      `ALTER TABLE public.hotels ADD COLUMN IF NOT EXISTS destination_id UUID REFERENCES public.destinations(id) ON UPDATE CASCADE ON DELETE SET NULL`
+    );
+    await db.execute(
+      `ALTER TABLE public.places ADD COLUMN IF NOT EXISTS best_time_to_visit TEXT`
+    );
+    await db.execute(
+      `ALTER TABLE public.places ADD COLUMN IF NOT EXISTS visitor_information TEXT`
+    );
+    return;
+  }
+
+  await db.execute(`CREATE EXTENSION IF NOT EXISTS "pgcrypto";`);
+
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS public.roles (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL UNIQUE,
       description TEXT NOT NULL,
-      permissions_json TEXT NOT NULL
+      permissions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS admin_users (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.admin_users (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       email TEXT NOT NULL UNIQUE,
       full_name TEXT NOT NULL,
       password_hash TEXT NOT NULL,
-      role_id TEXT NOT NULL REFERENCES roles(id) ON UPDATE CASCADE,
-      is_active INTEGER NOT NULL DEFAULT 1,
-      email_verified INTEGER NOT NULL DEFAULT 1,
+      role_id TEXT NOT NULL REFERENCES public.roles(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      email_verified BOOLEAN NOT NULL DEFAULT TRUE,
       verification_token TEXT,
-      two_factor_enabled INTEGER NOT NULL DEFAULT 0,
+      two_factor_enabled BOOLEAN NOT NULL DEFAULT FALSE,
       two_factor_secret TEXT,
       failed_attempts INTEGER NOT NULL DEFAULT 0,
-      locked_until TEXT,
-      last_login_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      locked_until TIMESTAMPTZ,
+      last_login_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users(email);
+    CREATE INDEX IF NOT EXISTS idx_admin_users_email ON public.admin_users(email);
 
-    CREATE TABLE IF NOT EXISTS admin_sessions (
-      id TEXT PRIMARY KEY,
-      admin_id TEXT NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
+    CREATE TABLE IF NOT EXISTS public.admin_sessions (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      admin_id UUID NOT NULL REFERENCES public.admin_users(id) ON DELETE CASCADE,
       token_hash TEXT NOT NULL UNIQUE,
       ip_address TEXT,
       user_agent TEXT,
-      expires_at TEXT NOT NULL,
-      revoked INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
+      expires_at TIMESTAMPTZ NOT NULL,
+      revoked BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_admin_sessions_token ON admin_sessions(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_admin_sessions_token ON public.admin_sessions(token_hash);
 
-    CREATE TABLE IF NOT EXISTS login_history (
-      id TEXT PRIMARY KEY,
-      admin_id TEXT REFERENCES admin_users(id) ON DELETE SET NULL,
+    CREATE TABLE IF NOT EXISTS public.login_history (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      admin_id UUID REFERENCES public.admin_users(id) ON DELETE SET NULL,
       email TEXT NOT NULL,
-      success INTEGER NOT NULL,
-      suspicious INTEGER NOT NULL DEFAULT 0,
+      success BOOLEAN NOT NULL,
+      suspicious BOOLEAN NOT NULL DEFAULT FALSE,
       ip_address TEXT,
       user_agent TEXT,
       reason TEXT,
-      created_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_login_history_created ON login_history(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_login_history_created ON public.login_history(created_at DESC);
 
-    CREATE TABLE IF NOT EXISTS password_resets (
-      id TEXT PRIMARY KEY,
-      admin_id TEXT NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
+    CREATE TABLE IF NOT EXISTS public.password_resets (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      admin_id UUID NOT NULL REFERENCES public.admin_users(id) ON DELETE CASCADE,
       token_hash TEXT NOT NULL UNIQUE,
-      expires_at TEXT NOT NULL,
-      used INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
+      expires_at TIMESTAMPTZ NOT NULL,
+      used BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS customers (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.customers (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       full_name TEXT NOT NULL,
       email TEXT NOT NULL UNIQUE,
       phone TEXT,
@@ -204,26 +327,27 @@ function initSchema(db: DatabaseSync) {
       country TEXT DEFAULT 'Pakistan',
       password_hash TEXT,
       notes TEXT,
-      last_activity_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      last_activity_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_customers_email ON customers(email);
+    CREATE INDEX IF NOT EXISTS idx_customers_email ON public.customers(email);
 
-    CREATE TABLE IF NOT EXISTS categories (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.categories (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       slug TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL,
       kind TEXT NOT NULL CHECK (kind IN ('tour', 'blog')),
       description TEXT,
-      created_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS destinations (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.destinations (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       slug TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL,
       tagline TEXT,
+      short_intro TEXT,
       country TEXT NOT NULL DEFAULT 'Pakistan',
       region TEXT NOT NULL,
       city_or_valley TEXT,
@@ -232,41 +356,44 @@ function initSchema(db: DatabaseSync) {
       travel_time TEXT,
       coordinates TEXT,
       image TEXT,
+      gallery_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      display_order INTEGER NOT NULL DEFAULT 100,
       description TEXT NOT NULL,
       travel_guide TEXT,
-      highlights_json TEXT NOT NULL DEFAULT '[]',
-      rating REAL NOT NULL DEFAULT 4.8,
-      featured_on_home INTEGER NOT NULL DEFAULT 0,
-      is_published INTEGER NOT NULL DEFAULT 1,
+      highlights_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      rating NUMERIC(3,2) NOT NULL DEFAULT 4.8,
+      featured_on_home BOOLEAN NOT NULL DEFAULT FALSE,
+      is_published BOOLEAN NOT NULL DEFAULT TRUE,
       seo_title TEXT,
       seo_description TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS hotels (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.hotels (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       slug TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL,
       location TEXT NOT NULL,
+      destination_id UUID REFERENCES public.destinations(id) ON UPDATE CASCADE ON DELETE SET NULL,
       destination_slug TEXT,
-      rating REAL NOT NULL DEFAULT 4.7,
+      rating NUMERIC(3,2) NOT NULL DEFAULT 4.7,
       reviews_count INTEGER NOT NULL DEFAULT 0,
       price_per_night INTEGER NOT NULL DEFAULT 0,
       badge TEXT,
       image TEXT,
       address TEXT,
-      amenities_json TEXT NOT NULL DEFAULT '[]',
-      room_types_json TEXT NOT NULL DEFAULT '[]',
+      amenities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      room_types_json JSONB NOT NULL DEFAULT '[]'::jsonb,
       description TEXT,
-      featured_on_home INTEGER NOT NULL DEFAULT 0,
-      is_published INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      featured_on_home BOOLEAN NOT NULL DEFAULT FALSE,
+      is_published BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS tours (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.tours (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       slug TEXT NOT NULL UNIQUE,
       title TEXT NOT NULL,
       duration TEXT NOT NULL,
@@ -279,60 +406,60 @@ function initSchema(db: DatabaseSync) {
       difficulty TEXT NOT NULL DEFAULT 'Easy',
       group_size TEXT,
       available_seats INTEGER NOT NULL DEFAULT 12,
-      departure_date TEXT,
-      return_date TEXT,
+      departure_date DATE,
+      return_date DATE,
       hotel_details TEXT,
       transport_details TEXT,
       image TEXT,
-      gallery_json TEXT NOT NULL DEFAULT '[]',
-      inclusions_json TEXT NOT NULL DEFAULT '[]',
-      exclusions_json TEXT NOT NULL DEFAULT '[]',
-      highlights_json TEXT NOT NULL DEFAULT '[]',
+      gallery_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      inclusions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      exclusions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      highlights_json JSONB NOT NULL DEFAULT '[]'::jsonb,
       description TEXT NOT NULL,
-      rating REAL NOT NULL DEFAULT 4.8,
+      rating NUMERIC(3,2) NOT NULL DEFAULT 4.8,
       reviews_count INTEGER NOT NULL DEFAULT 0,
       view_count INTEGER NOT NULL DEFAULT 0,
-      featured_on_home INTEGER NOT NULL DEFAULT 0,
-      is_published INTEGER NOT NULL DEFAULT 1,
+      featured_on_home BOOLEAN NOT NULL DEFAULT FALSE,
+      is_published BOOLEAN NOT NULL DEFAULT TRUE,
       seo_title TEXT,
       seo_description TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS tour_itineraries (
-      id TEXT PRIMARY KEY,
-      tour_id TEXT NOT NULL REFERENCES tours(id) ON DELETE CASCADE,
+    CREATE TABLE IF NOT EXISTS public.tour_itineraries (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      tour_id UUID NOT NULL REFERENCES public.tours(id) ON DELETE CASCADE,
       day_number INTEGER NOT NULL,
       title TEXT NOT NULL,
       summary TEXT NOT NULL,
       UNIQUE(tour_id, day_number)
     );
 
-    CREATE TABLE IF NOT EXISTS bookings (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.bookings (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       reference_code TEXT NOT NULL UNIQUE,
-      customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE RESTRICT,
+      customer_id UUID NOT NULL REFERENCES public.customers(id) ON DELETE RESTRICT,
       booking_type TEXT NOT NULL CHECK (booking_type IN ('tour', 'hotel')),
-      tour_id TEXT REFERENCES tours(id) ON DELETE SET NULL,
-      hotel_id TEXT REFERENCES hotels(id) ON DELETE SET NULL,
+      tour_id UUID REFERENCES public.tours(id) ON DELETE SET NULL,
+      hotel_id UUID REFERENCES public.hotels(id) ON DELETE SET NULL,
       item_title TEXT NOT NULL,
       travelers INTEGER NOT NULL DEFAULT 1 CHECK (travelers > 0),
       nights INTEGER NOT NULL DEFAULT 1,
-      travel_date TEXT NOT NULL,
+      travel_date DATE NOT NULL,
       total_price INTEGER NOT NULL CHECK (total_price >= 0),
       booking_status TEXT NOT NULL DEFAULT 'Pending' CHECK (booking_status IN ('Pending', 'Confirmed', 'Cancelled', 'Completed')),
       payment_status TEXT NOT NULL DEFAULT 'Unpaid' CHECK (payment_status IN ('Unpaid', 'Paid', 'Refunded', 'Failed')),
       admin_notes TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_bookings_status ON bookings(booking_status);
-    CREATE INDEX IF NOT EXISTS idx_bookings_created ON bookings(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_bookings_status ON public.bookings(booking_status);
+    CREATE INDEX IF NOT EXISTS idx_bookings_created ON public.bookings(created_at DESC);
 
-    CREATE TABLE IF NOT EXISTS payments (
-      id TEXT PRIMARY KEY,
-      booking_id TEXT NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+    CREATE TABLE IF NOT EXISTS public.payments (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      booking_id UUID NOT NULL REFERENCES public.bookings(id) ON DELETE CASCADE,
       transaction_ref TEXT NOT NULL UNIQUE,
       amount INTEGER NOT NULL CHECK (amount >= 0),
       currency TEXT NOT NULL DEFAULT 'PKR',
@@ -340,28 +467,33 @@ function initSchema(db: DatabaseSync) {
       payment_status TEXT NOT NULL DEFAULT 'Pending' CHECK (payment_status IN ('Pending', 'Paid', 'Failed', 'Refunded')),
       refund_status TEXT NOT NULL DEFAULT 'None' CHECK (refund_status IN ('None', 'Requested', 'Processed')),
       gateway_provider TEXT,
-      webhook_verified INTEGER NOT NULL DEFAULT 0,
-      paid_at TEXT,
-      created_at TEXT NOT NULL
+      gateway_session_id TEXT,
+      sender_account TEXT,
+      customer_reference TEXT,
+      proof_url TEXT,
+      verification_status TEXT NOT NULL DEFAULT 'Unverified' CHECK (verification_status IN ('Unverified', 'Submitted', 'Verified', 'Rejected')),
+      webhook_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      paid_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_payments_booking ON payments(booking_id);
+    CREATE INDEX IF NOT EXISTS idx_payments_booking ON public.payments(booking_id);
 
-    CREATE TABLE IF NOT EXISTS reviews (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.reviews (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       customer_name TEXT NOT NULL,
       location TEXT,
       trip_title TEXT,
-      tour_id TEXT REFERENCES tours(id) ON DELETE SET NULL,
+      tour_id UUID REFERENCES public.tours(id) ON DELETE SET NULL,
       rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
       quote TEXT NOT NULL,
       avatar TEXT,
       status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Approved', 'Rejected', 'Reported')),
-      featured_testimonial INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
+      featured_testimonial BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS inquiries (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.inquiries (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       inquiry_type TEXT NOT NULL DEFAULT 'traveler' CHECK (inquiry_type IN ('traveler', 'partner')),
       full_name TEXT NOT NULL,
       email TEXT NOT NULL,
@@ -370,32 +502,32 @@ function initSchema(db: DatabaseSync) {
       property_name TEXT,
       subject TEXT NOT NULL,
       message TEXT NOT NULL,
-      is_read INTEGER NOT NULL DEFAULT 0,
+      is_read BOOLEAN NOT NULL DEFAULT FALSE,
       reply_status TEXT NOT NULL DEFAULT 'Open' CHECK (reply_status IN ('Open', 'Replied', 'Closed')),
       internal_notes TEXT,
-      created_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS blog_posts (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.blog_posts (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       slug TEXT NOT NULL UNIQUE,
       title TEXT NOT NULL,
       excerpt TEXT NOT NULL,
       content TEXT NOT NULL,
       featured_image TEXT,
       category TEXT NOT NULL DEFAULT 'Travel Guides',
-      tags_json TEXT NOT NULL DEFAULT '[]',
+      tags_json JSONB NOT NULL DEFAULT '[]'::jsonb,
       status TEXT NOT NULL DEFAULT 'Draft' CHECK (status IN ('Draft', 'Published', 'Scheduled')),
-      published_at TEXT,
+      published_at TIMESTAMPTZ,
       author_name TEXT NOT NULL DEFAULT 'ExploreGB Editorial',
       seo_title TEXT,
       seo_description TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS media (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.media (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       file_name TEXT NOT NULL,
       original_name TEXT NOT NULL,
       folder TEXT NOT NULL DEFAULT 'general',
@@ -403,49 +535,49 @@ function initSchema(db: DatabaseSync) {
       size_bytes INTEGER NOT NULL,
       url TEXT NOT NULL UNIQUE,
       alt_text TEXT,
-      uploaded_by TEXT REFERENCES admin_users(id) ON DELETE SET NULL,
-      created_at TEXT NOT NULL
+      uploaded_by UUID REFERENCES public.admin_users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS notifications (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.notifications (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       type TEXT NOT NULL,
       title TEXT NOT NULL,
       message TEXT NOT NULL,
       link TEXT,
-      is_read INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
+      is_read BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS website_settings (
+    CREATE TABLE IF NOT EXISTS public.website_settings (
       key TEXT PRIMARY KEY,
-      value_json TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      value_json JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS audit_logs (
-      id TEXT PRIMARY KEY,
-      admin_id TEXT REFERENCES admin_users(id) ON DELETE SET NULL,
+    CREATE TABLE IF NOT EXISTS public.audit_logs (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      admin_id UUID REFERENCES public.admin_users(id) ON DELETE SET NULL,
       admin_email TEXT,
       action TEXT NOT NULL,
       resource_type TEXT NOT NULL,
       resource_id TEXT,
-      details_json TEXT,
+      details_json JSONB,
       ip_address TEXT,
-      created_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON public.audit_logs(created_at DESC);
 
-    CREATE TABLE IF NOT EXISTS page_views (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.page_views (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       path TEXT NOT NULL,
       referrer TEXT,
-      created_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_page_views_created ON page_views(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_page_views_created ON public.page_views(created_at DESC);
 
-    CREATE TABLE IF NOT EXISTS email_logs (
-      id TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS public.email_logs (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       recipient_email TEXT NOT NULL,
       subject TEXT NOT NULL,
       template_type TEXT NOT NULL,
@@ -454,83 +586,87 @@ function initSchema(db: DatabaseSync) {
       provider TEXT NOT NULL,
       error_message TEXT,
       html_preview TEXT,
-      created_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_email_logs_created ON email_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_email_logs_created ON public.email_logs(created_at DESC);
 
-    CREATE TABLE IF NOT EXISTS places (
-      id TEXT PRIMARY KEY,
-      destination_id TEXT NOT NULL REFERENCES destinations(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    CREATE TABLE IF NOT EXISTS public.places (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      destination_id UUID NOT NULL REFERENCES public.destinations(id) ON UPDATE CASCADE ON DELETE CASCADE,
       name TEXT NOT NULL,
       slug TEXT NOT NULL UNIQUE,
       category TEXT NOT NULL DEFAULT 'Cultural Places',
       short_intro TEXT,
       description TEXT NOT NULL,
       address TEXT,
-      latitude REAL,
-      longitude REAL,
+      latitude DOUBLE PRECISION,
+      longitude DOUBLE PRECISION,
       coordinates TEXT,
+      best_time_to_visit TEXT,
+      visitor_information TEXT,
       featured_image TEXT,
-      gallery_json TEXT NOT NULL DEFAULT '[]',
-      amenities_json TEXT NOT NULL DEFAULT '[]',
-      activities_json TEXT NOT NULL DEFAULT '[]',
+      gallery_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      amenities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      activities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
       price_per_night INTEGER,
-      is_featured INTEGER NOT NULL DEFAULT 0,
+      is_featured BOOLEAN NOT NULL DEFAULT FALSE,
       status TEXT NOT NULL DEFAULT 'Published' CHECK (status IN ('Published', 'Draft')),
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_places_destination ON places(destination_id);
-    CREATE INDEX IF NOT EXISTS idx_places_category ON places(category);
-    CREATE INDEX IF NOT EXISTS idx_places_status ON places(status);
+    CREATE INDEX IF NOT EXISTS idx_places_destination ON public.places(destination_id);
+    CREATE INDEX IF NOT EXISTS idx_places_category ON public.places(category);
+    CREATE INDEX IF NOT EXISTS idx_places_status ON public.places(status);
 
-    CREATE TABLE IF NOT EXISTS place_content_sections (
-      id TEXT PRIMARY KEY,
-      place_id TEXT NOT NULL REFERENCES places(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    CREATE TABLE IF NOT EXISTS public.place_content_sections (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      place_id UUID NOT NULL REFERENCES public.places(id) ON UPDATE CASCADE ON DELETE CASCADE,
       heading TEXT NOT NULL,
       content TEXT NOT NULL,
       image_url TEXT,
       image_caption TEXT,
       section_order INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_place_sections_place ON place_content_sections(place_id, section_order);
+    CREATE INDEX IF NOT EXISTS idx_place_sections_place ON public.place_content_sections(place_id, section_order);
 
-    CREATE TABLE IF NOT EXISTS place_images (
-      id TEXT PRIMARY KEY,
-      place_id TEXT NOT NULL REFERENCES places(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    CREATE TABLE IF NOT EXISTS public.place_images (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      place_id UUID NOT NULL REFERENCES public.places(id) ON UPDATE CASCADE ON DELETE CASCADE,
       image_url TEXT NOT NULL,
       thumbnail_url TEXT,
       caption TEXT,
       alt_text TEXT,
-      is_cover INTEGER NOT NULL DEFAULT 0,
+      is_cover BOOLEAN NOT NULL DEFAULT FALSE,
       display_order INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE INDEX IF NOT EXISTS idx_place_images_place ON place_images(place_id, display_order);
+    CREATE INDEX IF NOT EXISTS idx_place_images_place ON public.place_images(place_id, display_order);
   `);
-
-  // Non-destructive column upgrades for existing databases
-  ensureColumn(db, "places", "best_time_to_visit", "TEXT");
-  ensureColumn(db, "places", "visitor_information", "TEXT");
-  ensureColumn(db, "destinations", "short_intro", "TEXT");
-  ensureColumn(db, "destinations", "gallery_json", "TEXT NOT NULL DEFAULT '[]'");
-  ensureColumn(db, "destinations", "display_order", "INTEGER NOT NULL DEFAULT 100");
-  ensureColumn(db, "hotels", "destination_id", "TEXT REFERENCES destinations(id) ON UPDATE CASCADE ON DELETE SET NULL");
-  ensureColumn(db, "payments", "gateway_session_id", "TEXT");
-  ensureColumn(db, "payments", "sender_account", "TEXT");
-  ensureColumn(db, "payments", "customer_reference", "TEXT");
-  ensureColumn(db, "payments", "proof_url", "TEXT");
-  ensureColumn(
-    db,
-    "payments",
-    "verification_status",
-    "TEXT NOT NULL DEFAULT 'Unverified'"
-  );
 }
 
-function seedIfEmpty(db: DatabaseSync) {
+async function seedIfEmpty(db: PgDb): Promise<void> {
+  // Fast skip check: if roles and places are already populated, skip heavy seeding
+  const counts = await db.queryOne<{
+    roles_cnt: number;
+    places_cnt: number;
+    sections_cnt: number;
+  }>(
+    `SELECT
+      (SELECT COUNT(*)::int FROM public.roles) AS roles_cnt,
+      (SELECT COUNT(*)::int FROM public.places) AS places_cnt,
+      (SELECT COUNT(*)::int FROM public.place_content_sections) AS sections_cnt`
+  );
+  if (
+    counts &&
+    counts.roles_cnt >= 4 &&
+    counts.places_cnt > 0 &&
+    counts.sections_cnt > 0
+  ) {
+    return;
+  }
+
   const now = new Date().toISOString();
 
   // 1. Seed RBAC Roles
@@ -538,13 +674,15 @@ function seedIfEmpty(db: DatabaseSync) {
     {
       id: "super_admin",
       name: "Super Admin",
-      description: "Full system access including security, admins, backups, and payments.",
+      description:
+        "Full system access including security, admins, backups, and payments.",
       permissions: ["*"],
     },
     {
       id: "manager",
       name: "Manager",
-      description: "Manage tours, destinations, bookings, payments, customers, and reports.",
+      description:
+        "Manage tours, destinations, bookings, payments, customers, and reports.",
       permissions: [
         "overview:read",
         "tours:write",
@@ -561,7 +699,8 @@ function seedIfEmpty(db: DatabaseSync) {
     {
       id: "editor",
       name: "Editor",
-      description: "Manage website CMS, blogs, destinations, reviews, media, and SEO.",
+      description:
+        "Manage website CMS, blogs, destinations, reviews, media, and SEO.",
       permissions: [
         "overview:read",
         "cms:write",
@@ -576,7 +715,8 @@ function seedIfEmpty(db: DatabaseSync) {
     {
       id: "support_staff",
       name: "Support Staff",
-      description: "Manage contact inquiries, customer support notes, and booking statuses.",
+      description:
+        "Manage contact inquiries, customer support notes, and booking statuses.",
       permissions: [
         "overview:read",
         "inquiries:write",
@@ -589,237 +729,259 @@ function seedIfEmpty(db: DatabaseSync) {
     },
   ];
 
-  const insertRole = db.prepare(
-    `INSERT OR IGNORE INTO roles (id, name, description, permissions_json) VALUES (?, ?, ?, ?)`
-  );
   for (const r of roleSeeds) {
-    insertRole.run(r.id, r.name, r.description, JSON.stringify(r.permissions));
+    await db.execute(
+      `INSERT INTO public.roles (id, name, description, permissions_json)
+       VALUES ($1, $2, $3, $4::jsonb)
+       ON CONFLICT (id) DO NOTHING`,
+      [r.id, r.name, r.description, JSON.stringify(r.permissions)]
+    );
   }
 
   // 2. Seed Categories
   const catSeeds = [
-    { slug: "cultural-adventure", name: "Cultural & Adventure", kind: "tour", desc: "Multi-day valley & heritage itineraries" },
-    { slug: "alpine-trekking", name: "Alpine Trekking", kind: "tour", desc: "Meadow, glacier & basecamp treks" },
-    { slug: "lake-escapes", name: "Lakes & Valleys", kind: "tour", desc: "Scenic lakeside and valley tours" },
-    { slug: "travel-guides", name: "Travel Guides", kind: "blog", desc: "Seasonal road and packing guides for GB" },
-    { slug: "heritage-stories", name: "Heritage & Culture", kind: "blog", desc: "Forts, mosques, and Balti/Burusho heritage" },
+    {
+      slug: "cultural-adventure",
+      name: "Cultural & Adventure",
+      kind: "tour",
+      desc: "Multi-day valley & heritage itineraries",
+    },
+    {
+      slug: "alpine-trekking",
+      name: "Alpine Trekking",
+      kind: "tour",
+      desc: "Meadow, glacier & basecamp treks",
+    },
+    {
+      slug: "lake-escapes",
+      name: "Lakes & Valleys",
+      kind: "tour",
+      desc: "Scenic lakeside and valley tours",
+    },
+    {
+      slug: "travel-guides",
+      name: "Travel Guides",
+      kind: "blog",
+      desc: "Seasonal road and packing guides for GB",
+    },
+    {
+      slug: "heritage-stories",
+      name: "Heritage & Culture",
+      kind: "blog",
+      desc: "Forts, mosques, and Balti/Burusho heritage",
+    },
   ];
-  const insertCat = db.prepare(
-    `INSERT OR IGNORE INTO categories (id, slug, name, kind, description, created_at) VALUES (?, ?, ?, ?, ?, ?)`
-  );
   for (const c of catSeeds) {
-    insertCat.run(crypto.randomUUID(), c.slug, c.name, c.kind, c.desc, now);
+    await db.execute(
+      `INSERT INTO public.categories (id, slug, name, kind, description, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (slug) DO NOTHING`,
+      [crypto.randomUUID(), c.slug, c.name, c.kind, c.desc, now]
+    );
   }
 
-  // 3. Seed Destinations from existing staticDestinations (preserve existing content)
-  const destCount = (db.prepare(`SELECT COUNT(*) as c FROM destinations`).get() as { c: number }).c;
-  if (destCount === 0) {
-    const insertDest = db.prepare(`
-      INSERT OR IGNORE INTO destinations (
-        id, slug, name, tagline, country, region, city_or_valley, elevation,
-        best_season, travel_time, coordinates, image, description, travel_guide,
-        highlights_json, rating, featured_on_home, is_published, seo_title, seo_description,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'Pakistan', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-    `);
+  // 3. Seed Destinations
+  const destCountRow = await db.queryOne<{ c: number }>(
+    `SELECT COUNT(*)::int AS c FROM public.destinations`
+  );
+  if ((destCountRow?.c ?? 0) === 0) {
     for (const d of staticDestinations) {
-      insertDest.run(
-        crypto.randomUUID(),
-        d.slug,
-        d.name,
-        d.tagline,
-        d.region,
-        d.name,
-        d.elevation,
-        d.bestSeason,
-        d.travelTime,
-        d.coordinates,
-        d.image,
-        d.description,
-        `Accessible via ${d.travelTime}. Recommended visiting window: ${d.bestSeason}.`,
-        JSON.stringify(d.highlights),
-        d.rating,
-        d.featuredOnHome ? 1 : 0,
-        `${d.name} Travel Guide — ExploreGB`,
-        d.description.slice(0, 155),
-        now,
-        now
+      await db.execute(
+        `INSERT INTO public.destinations (
+          id, slug, name, tagline, country, region, city_or_valley, elevation,
+          best_season, travel_time, coordinates, image, description, travel_guide,
+          highlights_json, rating, featured_on_home, is_published, seo_title, seo_description,
+          created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, 'Pakistan', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16, TRUE, $17, $18, $19, $20)
+        ON CONFLICT (slug) DO NOTHING`,
+        [
+          crypto.randomUUID(),
+          d.slug,
+          d.name,
+          d.tagline,
+          d.region,
+          d.name,
+          d.elevation,
+          d.bestSeason,
+          d.travelTime,
+          d.coordinates,
+          d.image,
+          d.description,
+          `Accessible via ${d.travelTime}. Recommended visiting window: ${d.bestSeason}.`,
+          JSON.stringify(d.highlights),
+          d.rating,
+          Boolean(d.featuredOnHome),
+          `${d.name} Travel Guide — ExploreGB`,
+          d.description.slice(0, 155),
+          now,
+          now,
+        ]
       );
     }
   }
 
-  // 4. Seed Hotels from existing staticHotels
-  const hotelCount = (db.prepare(`SELECT COUNT(*) as c FROM hotels`).get() as { c: number }).c;
-  if (hotelCount === 0) {
-    const insertHotel = db.prepare(`
-      INSERT OR IGNORE INTO hotels (
-        id, slug, name, location, destination_slug, rating, reviews_count,
-        price_per_night, badge, image, address, amenities_json, room_types_json,
-        description, featured_on_home, is_published, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-    `);
+  // 4. Seed Hotels
+  const hotelCountRow = await db.queryOne<{ c: number }>(
+    `SELECT COUNT(*)::int AS c FROM public.hotels`
+  );
+  if ((hotelCountRow?.c ?? 0) === 0) {
     for (const h of staticHotels) {
-      insertHotel.run(
-        crypto.randomUUID(),
-        h.slug,
-        h.name,
-        h.location,
-        h.destinationSlug,
-        h.rating,
-        h.reviewsCount,
-        h.pricePerNight,
-        h.badge,
-        h.image,
-        h.address,
-        JSON.stringify(h.amenities),
-        JSON.stringify(h.roomTypes),
-        h.description,
-        h.featuredOnHome ? 1 : 0,
-        now,
-        now
+      await db.execute(
+        `INSERT INTO public.hotels (
+          id, slug, name, location, destination_slug, rating, reviews_count,
+          price_per_night, badge, image, address, amenities_json, room_types_json,
+          description, featured_on_home, is_published, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15, TRUE, $16, $17)
+        ON CONFLICT (slug) DO NOTHING`,
+        [
+          crypto.randomUUID(),
+          h.slug,
+          h.name,
+          h.location,
+          h.destinationSlug,
+          h.rating,
+          h.reviewsCount,
+          h.pricePerNight,
+          h.badge,
+          h.image,
+          h.address,
+          JSON.stringify(h.amenities),
+          JSON.stringify(h.roomTypes),
+          h.description,
+          Boolean(h.featuredOnHome),
+          now,
+          now,
+        ]
       );
-    }
-  } else {
-    const checkRoomStmt = db.prepare(
-      `SELECT room_types_json FROM hotels WHERE slug = ?`
-    );
-    const updRoomStmt = db.prepare(
-      `UPDATE hotels SET room_types_json = ?, updated_at = ? WHERE slug = ?`
-    );
-    for (const h of staticHotels) {
-      const existing = checkRoomStmt.get(h.slug) as
-        | { room_types_json: string }
-        | undefined;
-      if (existing && !existing.room_types_json.includes('"image"')) {
-        updRoomStmt.run(JSON.stringify(h.roomTypes), now, h.slug);
-      }
     }
   }
 
-  // 5. Seed Tour Packages & Itineraries from existing staticTours
-  const tourCount = (db.prepare(`SELECT COUNT(*) as c FROM tours`).get() as { c: number }).c;
-  if (tourCount === 0) {
-    const insertTour = db.prepare(`
-      INSERT OR IGNORE INTO tours (
-        id, slug, title, duration, days, price, discount_price, destination,
-        destination_slug, category_slug, difficulty, group_size, available_seats,
-        departure_date, return_date, hotel_details, transport_details, image,
-        gallery_json, inclusions_json, exclusions_json, highlights_json,
-        description, rating, reviews_count, view_count, featured_on_home,
-        is_published, seo_title, seo_description, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 12, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?)
-    `);
-    const insertItin = db.prepare(`
-      INSERT OR IGNORE INTO tour_itineraries (id, tour_id, day_number, title, summary)
-      VALUES (?, ?, ?, ?, ?)
-    `);
-
+  // 5. Seed Tour Packages & Itineraries
+  const tourCountRow = await db.queryOne<{ c: number }>(
+    `SELECT COUNT(*)::int AS c FROM public.tours`
+  );
+  if ((tourCountRow?.c ?? 0) === 0) {
     for (const t of staticTours) {
       const tourId = crypto.randomUUID();
-      insertTour.run(
-        tourId,
-        t.slug,
-        t.title,
-        t.duration,
-        t.days,
-        t.price,
-        t.destination,
-        t.destinationSlug,
-        t.difficulty === "Adventure" ? "alpine-trekking" : "cultural-adventure",
-        t.difficulty,
-        t.groupSize,
-        "Verified mountain hotels & lodges (twin/double occupancy)",
-        "Private 4x4 Prado / AC HiAce with experienced mountain driver",
-        t.image,
-        JSON.stringify([t.image]),
-        JSON.stringify(t.inclusions),
-        JSON.stringify([
-          "Domestic airfare (optional add-on)",
-          "Personal trekking equipment & medical insurance",
-          "Meals not explicitly listed in inclusions",
-        ]),
-        JSON.stringify(t.highlights),
-        t.description,
-        t.rating,
-        t.reviewsCount,
-        t.featuredOnHome ? 1 : 0,
-        `${t.title} — ${t.duration} | ExploreGB`,
-        t.description.slice(0, 155),
-        now,
-        now
+      const inserted = await db.execute(
+        `INSERT INTO public.tours (
+          id, slug, title, duration, days, price, discount_price, destination,
+          destination_slug, category_slug, difficulty, group_size, available_seats,
+          departure_date, return_date, hotel_details, transport_details, image,
+          gallery_json, inclusions_json, exclusions_json, highlights_json,
+          description, rating, reviews_count, view_count, featured_on_home,
+          is_published, seo_title, seo_description, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10, $11, 12, NULL, NULL, $12, $13, $14, $15::jsonb, $16::jsonb, $17::jsonb, $18::jsonb, $19, $20, $21, 0, $22, TRUE, $23, $24, $25, $26)
+        ON CONFLICT (slug) DO NOTHING`,
+        [
+          tourId,
+          t.slug,
+          t.title,
+          t.duration,
+          t.days,
+          t.price,
+          t.destination,
+          t.destinationSlug,
+          t.difficulty === "Adventure" ? "alpine-trekking" : "cultural-adventure",
+          t.difficulty,
+          t.groupSize,
+          "Verified mountain hotels & lodges (twin/double occupancy)",
+          "Private 4x4 Prado / AC HiAce with experienced mountain driver",
+          t.image,
+          JSON.stringify([t.image]),
+          JSON.stringify(t.inclusions),
+          JSON.stringify([
+            "Domestic airfare (optional add-on)",
+            "Personal trekking equipment & medical insurance",
+            "Meals not explicitly listed in inclusions",
+          ]),
+          JSON.stringify(t.highlights),
+          t.description,
+          t.rating,
+          t.reviewsCount,
+          Boolean(t.featuredOnHome),
+          `${t.title} — ${t.duration} | ExploreGB`,
+          t.description.slice(0, 155),
+          now,
+          now,
+        ]
       );
-      for (const step of t.itinerary) {
-        insertItin.run(crypto.randomUUID(), tourId, step.day, step.title, step.summary);
+      if (inserted.rowCount > 0) {
+        for (const step of t.itinerary) {
+          await db.execute(
+            `INSERT INTO public.tour_itineraries (id, tour_id, day_number, title, summary)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (tour_id, day_number) DO NOTHING`,
+            [crypto.randomUUID(), tourId, step.day, step.title, step.summary]
+          );
+        }
       }
     }
   }
 
-  // 6. Seed Approved Testimonials from existing staticTestimonials
-  const revCount = (db.prepare(`SELECT COUNT(*) as c FROM reviews`).get() as { c: number }).c;
-  if (revCount === 0) {
-    const insertReview = db.prepare(`
-      INSERT OR IGNORE INTO reviews (
-        id, customer_name, location, trip_title, tour_id, rating, quote, avatar,
-        status, featured_testimonial, created_at
-      ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'Approved', 1, ?)
-    `);
+  // 6. Seed Approved Testimonials
+  const revCountRow = await db.queryOne<{ c: number }>(
+    `SELECT COUNT(*)::int AS c FROM public.reviews`
+  );
+  if ((revCountRow?.c ?? 0) === 0) {
     for (const r of staticTestimonials) {
-      insertReview.run(
-        crypto.randomUUID(),
-        r.name,
-        r.location,
-        r.trip,
-        r.rating,
-        r.quote,
-        r.avatar ?? null,
-        now
+      await db.execute(
+        `INSERT INTO public.reviews (
+          id, customer_name, location, trip_title, tour_id, rating, quote, avatar,
+          status, featured_testimonial, created_at
+        ) VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, 'Approved', TRUE, $8)`,
+        [
+          crypto.randomUUID(),
+          r.name,
+          r.location,
+          r.trip,
+          r.rating,
+          r.quote,
+          r.avatar ?? null,
+          now,
+        ]
       );
     }
   }
 
   // 7. Seed Default Website CMS Settings
-  const settingsExist = db
-    .prepare(`SELECT key FROM website_settings WHERE key = 'cms'`)
-    .get();
-  if (!settingsExist) {
-    db.prepare(
-      `INSERT INTO website_settings (key, value_json, updated_at) VALUES ('cms', ?, ?)`
-    ).run(JSON.stringify(DEFAULT_CMS_SETTINGS), now);
-  }
+  await db.execute(
+    `INSERT INTO public.website_settings (key, value_json, updated_at)
+     VALUES ('cms', $1::jsonb, $2)
+     ON CONFLICT (key) DO NOTHING`,
+    [JSON.stringify(DEFAULT_CMS_SETTINGS), now]
+  );
 
-  // 8. Seed Existing Local Public Images into Media Library
-  const mediaCount = (db.prepare(`SELECT COUNT(*) as c FROM media`).get() as { c: number }).c;
-  if (mediaCount === 0) {
-    const imgDir = path.join(process.cwd(), "public", "images");
-    if (fs.existsSync(imgDir)) {
-      const insertMedia = db.prepare(`
-        INSERT OR IGNORE INTO media (id, file_name, original_name, folder, mime_type, size_bytes, url, alt_text, uploaded_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-      `);
-      for (const fname of fs.readdirSync(imgDir)) {
-        if (!/\.(jpe?g|png|webp)$/i.test(fname)) continue;
-        const stat = fs.statSync(path.join(imgDir, fname));
-        const folder = fname.startsWith("hotel-")
-          ? "hotels"
-          : fname.startsWith("dest-")
-            ? "destinations"
-            : "general";
-        insertMedia.run(
+  // 8. Seed Static Public Images into Media Library (zero filesystem reads)
+  const mediaCountRow = await db.queryOne<{ c: number }>(
+    `SELECT COUNT(*)::int AS c FROM public.media`
+  );
+  if ((mediaCountRow?.c ?? 0) === 0) {
+    for (const img of STATIC_PUBLIC_IMAGES) {
+      const folder = img.file.startsWith("hotel-")
+        ? "hotels"
+        : img.file.startsWith("dest-")
+          ? "destinations"
+          : "general";
+      await db.execute(
+        `INSERT INTO public.media (id, file_name, original_name, folder, mime_type, size_bytes, url, alt_text, uploaded_by, created_at)
+         VALUES ($1, $2, $3, $4, $5, 0, $6, $7, NULL, $8)
+         ON CONFLICT (url) DO NOTHING`,
+        [
           crypto.randomUUID(),
-          fname,
-          fname,
+          img.file,
+          img.file,
           folder,
-          "image/jpeg",
-          stat.size,
-          `/images/${fname}`,
-          fname.replace(/[-_]/g, " ").replace(/\.[^.]+$/, ""),
-          now
-        );
-      }
+          img.mime,
+          `/images/${img.file}`,
+          img.file.replace(/[-_]/g, " ").replace(/\.[^.]+$/, ""),
+          now,
+        ]
+      );
     }
   }
 
-  // 9. Ensure Main Geographical Destinations Exist (non-destructive)
+  // 9. Ensure Main Geographical Destinations Exist
   const mainDestinationHubs = [
     {
       slug: "khaplu",
@@ -833,7 +995,7 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/dest-khaplu.jpg",
       description:
         "Historic seat of the Yabgo dynasty in Ghanche, known for Khaplu Palace, 14th-century Chaqchan Mosque, Saling orchards, and granite peaks along the Shyok River.",
-      featured: 1,
+      featured: true,
       order: 1,
     },
     {
@@ -848,7 +1010,7 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/dest-skardu.jpg",
       description:
         "Gateway to K2 and Baltistan's lake basin, home to Upper & Lower Kachura, Shangrila Resort, Satpara Lake, Manthokha Waterfall, and Deosai Plains.",
-      featured: 1,
+      featured: true,
       order: 2,
     },
     {
@@ -863,7 +1025,7 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/testimonial-fort.jpg",
       description:
         "Fertile Balti river valley linking Sarfaranga Cold Desert dunes, 17th-century Shigar Fort (Fong-Khar), Ambriq Mosque, and the Askole approach to K2.",
-      featured: 1,
+      featured: true,
       order: 3,
     },
     {
@@ -878,7 +1040,7 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/dest-gilgit.jpg",
       description:
         "Administrative capital of Gilgit-Baltistan bridging the Gilgit and Hunza rivers, close to Kargah Buddha rock carving, Danyore Bridge, and Naltar Valley.",
-      featured: 1,
+      featured: true,
       order: 4,
     },
     {
@@ -893,7 +1055,7 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/dest-hunza.jpg",
       description:
         "Terraced apricot valley beneath Ultar Sar and Rakaposhi featuring UNESCO-recognized Baltit and Altit forts, Attabad Lake, Passu Cones, and Hussaini Bridge.",
-      featured: 1,
+      featured: true,
       order: 5,
     },
     {
@@ -908,7 +1070,7 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/dest-passu.jpg",
       description:
         "Neighboring Hunza across the river, Nagar hosts Rakaposhi Base Camp at Minapin, Hopar (Bualtar) Glacier, and alpine treks to Rush Lake.",
-      featured: 1,
+      featured: true,
       order: 6,
     },
     {
@@ -923,7 +1085,7 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/dest-astore.jpg",
       description:
         "Lush alpine pine district leading to Rama Meadows, Rama Lake, the dramatic Rupal Face of Nanga Parbat, and the western ascent into Deosai.",
-      featured: 0,
+      featured: false,
       order: 7,
     },
     {
@@ -938,7 +1100,7 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/hotel-lake-view.jpg",
       description:
         "Known as the Land of Lakes, Ghizer stretches from Gupis and Khalti Lake to Phander Valley and the Shandur Top polo grounds.",
-      featured: 0,
+      featured: false,
       order: 8,
     },
     {
@@ -953,7 +1115,7 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/hero-gb.jpg",
       description:
         "Easternmost district of Gilgit-Baltistan encompassing Hushe Valley, Masherbrum Base Camp, and historic Balti villages along the Shyok basin.",
-      featured: 0,
+      featured: false,
       order: 9,
     },
     {
@@ -968,7 +1130,7 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/dest-fairy-meadows.jpg",
       description:
         "Home to Chilas rock carvings along the Indus, Babusar Pass (4,173 m), Raikot Bridge, and the famed meadow camps of Fairy Meadows facing Nanga Parbat.",
-      featured: 0,
+      featured: false,
       order: 10,
     },
     {
@@ -983,71 +1145,72 @@ function seedIfEmpty(db: DatabaseSync) {
       image: "/images/dest-fairy-meadows.jpg",
       description:
         "Remote frontier valleys across Kharmang, Shimshal, and Chapursan featuring waterfalls, high mountain passes, and traditional Pamiri & Balti settlements.",
-      featured: 0,
+      featured: false,
       order: 11,
     },
   ];
 
-  const insertHub = db.prepare(`
-    INSERT OR IGNORE INTO destinations (
-      id, slug, name, tagline, country, region, city_or_valley, elevation,
-      best_season, travel_time, coordinates, image, short_intro, description, travel_guide,
-      highlights_json, gallery_json, rating, featured_on_home, is_published, display_order,
-      seo_title, seo_description, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'Pakistan', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, 4.8, ?, 1, ?, ?, ?, ?, ?)
-  `);
-  const updateOrderStmt = db.prepare(
-    `UPDATE destinations SET display_order = COALESCE(NULLIF(display_order, 100), ?) WHERE slug = ?`
-  );
-
   for (const hub of mainDestinationHubs) {
-    insertHub.run(
-      crypto.randomUUID(),
-      hub.slug,
-      hub.name,
-      hub.tagline,
-      hub.region,
-      hub.name,
-      hub.elevation,
-      hub.bestSeason,
-      hub.travelTime,
-      hub.coordinates,
-      hub.image,
-      hub.tagline,
-      hub.description,
-      `Access: ${hub.travelTime}. Best season: ${hub.bestSeason}.`,
-      JSON.stringify([hub.image]),
-      hub.featured,
-      hub.order,
-      `${hub.name} Destination Guide — ExploreGB`,
-      hub.description.slice(0, 155),
-      now,
-      now
+    await db.execute(
+      `INSERT INTO public.destinations (
+        id, slug, name, tagline, country, region, city_or_valley, elevation,
+        best_season, travel_time, coordinates, image, short_intro, description, travel_guide,
+        highlights_json, gallery_json, rating, featured_on_home, is_published, display_order,
+        seo_title, seo_description, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'Pakistan', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, '[]'::jsonb, $15::jsonb, 4.8, $16, TRUE, $17, $18, $19, $20, $21)
+      ON CONFLICT (slug) DO NOTHING`,
+      [
+        crypto.randomUUID(),
+        hub.slug,
+        hub.name,
+        hub.tagline,
+        hub.region,
+        hub.name,
+        hub.elevation,
+        hub.bestSeason,
+        hub.travelTime,
+        hub.coordinates,
+        hub.image,
+        hub.tagline,
+        hub.description,
+        `Access: ${hub.travelTime}. Best season: ${hub.bestSeason}.`,
+        JSON.stringify([hub.image]),
+        hub.featured,
+        hub.order,
+        `${hub.name} Destination Guide — ExploreGB`,
+        hub.description.slice(0, 155),
+        now,
+        now,
+      ]
     );
-    updateOrderStmt.run(hub.order, hub.slug);
+    await db.execute(
+      `UPDATE public.destinations
+       SET display_order = COALESCE(NULLIF(display_order, 100), $1)
+       WHERE slug = $2`,
+      [hub.order, hub.slug]
+    );
   }
 
-  // Link existing hotels cleanly to their matching destination_id where NULL
-  db.exec(`
-    UPDATE hotels
+  await db.execute(`
+    UPDATE public.hotels
     SET destination_id = (
-      SELECT d.id FROM destinations d
-      WHERE lower(d.slug) = lower(hotels.destination_slug)
-         OR lower(d.name) = lower(hotels.location)
+      SELECT d.id FROM public.destinations d
+      WHERE LOWER(d.slug) = LOWER(public.hotels.destination_slug)
+         OR LOWER(d.name) = LOWER(public.hotels.location)
       LIMIT 1
     )
-    WHERE destination_id IS NULL;
+    WHERE destination_id IS NULL
   `);
 
-  // 10. Seed Initial Relational Places mapped to destination_id (only when places table is empty)
-  const placeCount = (db.prepare(`SELECT COUNT(*) as c FROM places`).get() as { c: number }).c;
-  if (placeCount === 0) {
-    const destIdBySlug = (slug: string): string | null => {
-      const row = db
-        .prepare(`SELECT id FROM destinations WHERE slug = ? LIMIT 1`)
-        .get(slug) as { id: string } | undefined;
-      return row ? row.id : null;
-    };
+  // 10. Seed Initial Relational Places
+  const placeCountRow = await db.queryOne<{ c: number }>(
+    `SELECT COUNT(*)::int AS c FROM public.places`
+  );
+  if ((placeCountRow?.c ?? 0) === 0) {
+    const destRows = await db.query<{ id: string; slug: string }>(
+      `SELECT id, slug FROM public.destinations`
+    );
+    const destIdMap = new Map(destRows.map((d) => [d.slug, d.id]));
 
     const seedPlaces: {
       destSlug: string;
@@ -1061,9 +1224,8 @@ function seedIfEmpty(db: DatabaseSync) {
       lng: number;
       image: string;
       gallery: string[];
-      featured?: number;
+      featured?: boolean;
     }[] = [
-      // Khaplu
       {
         destSlug: "khaplu",
         slug: "khaplu-palace",
@@ -1077,11 +1239,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 76.3358,
         image: "/images/dest-khaplu.jpg",
         gallery: ["/images/dest-khaplu.jpg", "/images/testimonial-fort.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "khaplu",
-        slug: "chaqchan-mosque-khaplu",
+        slug: "chaqchan-mosque",
         name: "Chaqchan Mosque",
         category: "Cultural Places",
         shortIntro: "14th-century wooden mosque attributed to Mir Sayyid Ali Hamadani.",
@@ -1092,11 +1254,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 76.3389,
         image: "/images/testimonial-fort.jpg",
         gallery: ["/images/testimonial-fort.jpg", "/images/dest-khaplu.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "khaplu",
-        slug: "saling-village-khaplu",
+        slug: "saling",
         name: "Saling",
         category: "Cultural Places",
         shortIntro: "Terraced orchard village overlooking the Shyok & Saltoro confluence.",
@@ -1110,7 +1272,7 @@ function seedIfEmpty(db: DatabaseSync) {
       },
       {
         destSlug: "khaplu",
-        slug: "thoqsi-khar-khaplu",
+        slug: "thoqsi-khar",
         name: "Thoqsi Khar",
         category: "Historical Places",
         shortIntro: "Elevated fortress viewpoint watching over the Khaplu plain.",
@@ -1124,7 +1286,7 @@ function seedIfEmpty(db: DatabaseSync) {
       },
       {
         destSlug: "khaplu",
-        slug: "haldi-cones-khaplu",
+        slug: "haldi-cones",
         name: "Haldi Cones",
         category: "Mountains",
         shortIntro: "Jagged granite spires rising dramatically above Hushe & Haldi.",
@@ -1135,12 +1297,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 76.4012,
         image: "/images/dest-passu.jpg",
         gallery: ["/images/dest-passu.jpg", "/images/hero-gb.jpg"],
-        featured: 1,
+        featured: true,
       },
-      // Skardu
       {
         destSlug: "skardu",
-        slug: "shangrila-resort-skardu",
+        slug: "shangrila-resort",
         name: "Shangrila Resort",
         category: "Hotels",
         shortIntro: "Iconic red-roofed lakeside cottages at Lower Kachura.",
@@ -1151,7 +1312,7 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 75.4547,
         image: "/images/hotel-lake-view.jpg",
         gallery: ["/images/hotel-lake-view.jpg", "/images/dest-skardu.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "skardu",
@@ -1166,7 +1327,7 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 75.4442,
         image: "/images/dest-skardu.jpg",
         gallery: ["/images/dest-skardu.jpg", "/images/hotel-lake-view.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "skardu",
@@ -1195,11 +1356,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 75.4856,
         image: "/images/hero-gb.jpg",
         gallery: ["/images/hero-gb.jpg", "/images/dest-astore.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "skardu",
-        slug: "satpara-lake-skardu",
+        slug: "satpara-lake",
         name: "Satpara Lake",
         category: "Lakes",
         shortIntro: "Glacial reservoir supplying freshwater to Skardu valley.",
@@ -1224,12 +1385,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 75.9875,
         image: "/images/dest-astore.jpg",
         gallery: ["/images/dest-astore.jpg", "/images/dest-skardu.jpg"],
-        featured: 1,
+        featured: true,
       },
-      // Shigar
       {
         destSlug: "shigar",
-        slug: "shigar-fort-fong-khar",
+        slug: "shigar-fort",
         name: "Shigar Fort",
         category: "Historical Places",
         shortIntro: "17th-century Balti palace restored into a heritage museum & lodge.",
@@ -1240,7 +1400,7 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 75.7364,
         image: "/images/testimonial-fort.jpg",
         gallery: ["/images/testimonial-fort.jpg", "/images/dest-khaplu.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "shigar",
@@ -1255,11 +1415,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 75.7242,
         image: "/images/dest-skardu.jpg",
         gallery: ["/images/dest-skardu.jpg", "/images/hero-gb.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "shigar",
-        slug: "ambriq-mosque-shigar",
+        slug: "ambriq-mosque",
         name: "Ambriq Mosque",
         category: "Cultural Places",
         shortIntro: "14th-century wooden mosque recognized by UNESCO heritage awards.",
@@ -1271,10 +1431,9 @@ function seedIfEmpty(db: DatabaseSync) {
         image: "/images/dest-khaplu.jpg",
         gallery: ["/images/dest-khaplu.jpg"],
       },
-      // Hunza
       {
         destSlug: "hunza",
-        slug: "altit-fort-hunza",
+        slug: "altit-fort",
         name: "Altit Fort",
         category: "Historical Places",
         shortIntro: "Over 900-year-old ancestral fortress rising above the Hunza River.",
@@ -1285,11 +1444,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 74.6828,
         image: "/images/testimonial-fort.jpg",
         gallery: ["/images/testimonial-fort.jpg", "/images/dest-hunza.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "hunza",
-        slug: "baltit-fort-hunza",
+        slug: "baltit-fort",
         name: "Baltit Fort",
         category: "Historical Places",
         shortIntro: "UNESCO-tentative palace above Karimabad overlooking Rakaposhi.",
@@ -1300,11 +1459,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 74.6697,
         image: "/images/dest-hunza.jpg",
         gallery: ["/images/dest-hunza.jpg", "/images/testimonial-fort.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "hunza",
-        slug: "attabad-lake-hunza",
+        slug: "attabad-lake",
         name: "Attabad Lake",
         category: "Lakes",
         shortIntro: "Deep turquoise mountain lake along Upper Hunza (Gojal).",
@@ -1315,11 +1474,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 74.8522,
         image: "/images/hotel-lake-view.jpg",
         gallery: ["/images/hotel-lake-view.jpg", "/images/dest-passu.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "hunza",
-        slug: "passu-cones-hunza",
+        slug: "passu-cones",
         name: "Passu Cones",
         category: "Mountains",
         shortIntro: "Iconic jagged cathedral peaks framing Upper Hunza on KKH.",
@@ -1330,7 +1489,7 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 74.8825,
         image: "/images/dest-passu.jpg",
         gallery: ["/images/dest-passu.jpg", "/images/hero-gb.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "hunza",
@@ -1345,12 +1504,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 74.8806,
         image: "/images/dest-passu.jpg",
         gallery: ["/images/dest-passu.jpg", "/images/dest-hunza.jpg"],
-        featured: 1,
+        featured: true,
       },
-      // Gilgit
       {
         destSlug: "gilgit",
-        slug: "kargah-buddha-gilgit",
+        slug: "kargah-buddha",
         name: "Kargah Buddha",
         category: "Historical Places",
         shortIntro: "7th-century 50-foot rock-carved Buddha overlooking Kargah Nullah.",
@@ -1361,11 +1519,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 74.2414,
         image: "/images/dest-gilgit.jpg",
         gallery: ["/images/dest-gilgit.jpg"],
-        featured: 1,
+        featured: true,
       },
       {
         destSlug: "gilgit",
-        slug: "naltar-lakes-gilgit",
+        slug: "naltar-lakes",
         name: "Naltar Lakes",
         category: "Lakes",
         shortIntro: "Three colorful alpine lakes nestled in pine forests north of Gilgit.",
@@ -1376,12 +1534,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 74.1731,
         image: "/images/dest-astore.jpg",
         gallery: ["/images/dest-astore.jpg", "/images/dest-gilgit.jpg"],
-        featured: 1,
+        featured: true,
       },
-      // Nagar
       {
         destSlug: "nagar",
-        slug: "hopar-glacier-nagar",
+        slug: "hopar-glacier",
         name: "Hopar Glacier",
         category: "Adventure Activities",
         shortIntro: "Dramatic accessible valley glacier in Hopar, Nagar.",
@@ -1392,12 +1549,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 74.7775,
         image: "/images/dest-passu.jpg",
         gallery: ["/images/dest-passu.jpg", "/images/dest-hunza.jpg"],
-        featured: 1,
+        featured: true,
       },
-      // Astore
       {
         destSlug: "astore",
-        slug: "rama-lake-meadows-astore",
+        slug: "rama-meadows-lake",
         name: "Rama Meadows & Lake",
         category: "Lakes",
         shortIntro: "Fragrant cedar forest meadows and tranquil lake beneath Chongra Peak.",
@@ -1408,12 +1564,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 74.7908,
         image: "/images/dest-astore.jpg",
         gallery: ["/images/dest-astore.jpg"],
-        featured: 1,
+        featured: true,
       },
-      // Ghizer
       {
         destSlug: "ghizer",
-        slug: "phander-lake-ghizer",
+        slug: "phander-lake",
         name: "Phander Lake",
         category: "Lakes",
         shortIntro: "Emerald river-meadow lake framed by willow trees in Ghizer.",
@@ -1424,12 +1579,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 72.9311,
         image: "/images/hotel-lake-view.jpg",
         gallery: ["/images/hotel-lake-view.jpg", "/images/hero-gb.jpg"],
-        featured: 1,
+        featured: true,
       },
-      // Ghanche
       {
         destSlug: "ghanche",
-        slug: "hushe-valley-ghanche",
+        slug: "hushe-valley",
         name: "Hushe Valley",
         category: "Mountains",
         shortIntro: "Alpine village gateway to Masherbrum, K6, K7, and Gondogoro La.",
@@ -1440,12 +1594,11 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 76.3653,
         image: "/images/hero-gb.jpg",
         gallery: ["/images/hero-gb.jpg", "/images/dest-khaplu.jpg"],
-        featured: 1,
+        featured: true,
       },
-      // Diamer
       {
         destSlug: "diamer",
-        slug: "fairy-meadows-diamer",
+        slug: "fairy-meadows",
         name: "Fairy Meadows",
         category: "Mountains",
         shortIntro: "Iconic 3,300m alpine pasture directly facing Nanga Parbat.",
@@ -1456,9 +1609,8 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 74.5767,
         image: "/images/dest-fairy-meadows.jpg",
         gallery: ["/images/dest-fairy-meadows.jpg", "/images/hero-gb.jpg"],
-        featured: 1,
+        featured: true,
       },
-      // Other Destinations
       {
         destSlug: "other-destinations",
         slug: "shimshal-valley",
@@ -1472,91 +1624,57 @@ function seedIfEmpty(db: DatabaseSync) {
         lng: 75.3358,
         image: "/images/dest-passu.jpg",
         gallery: ["/images/dest-passu.jpg"],
-        featured: 1,
+        featured: true,
       },
     ];
 
-    const insertPlace = db.prepare(`
-      INSERT OR IGNORE INTO places (
-        id, destination_id, name, slug, category, short_intro, description,
-        address, latitude, longitude, coordinates, featured_image, gallery_json,
-        is_featured, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Published', ?, ?)
-    `);
-
     for (const p of seedPlaces) {
-      const destId = destIdBySlug(p.destSlug);
+      const destId = destIdMap.get(p.destSlug);
       if (!destId) continue;
-      insertPlace.run(
-        crypto.randomUUID(),
-        destId,
-        p.name,
-        p.slug,
-        p.category,
-        p.shortIntro,
-        p.description,
-        p.address,
-        p.lat,
-        p.lng,
-        `${p.lat}, ${p.lng}`,
-        p.image,
-        JSON.stringify(p.gallery),
-        p.featured ? 1 : 0,
-        now,
-        now
+      await db.execute(
+        `INSERT INTO public.places (
+          id, destination_id, name, slug, category, short_intro, description,
+          address, latitude, longitude, coordinates, featured_image, gallery_json,
+          is_featured, status, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, 'Published', $15, $16)
+        ON CONFLICT (slug) DO NOTHING`,
+        [
+          crypto.randomUUID(),
+          destId,
+          p.name,
+          p.slug,
+          p.category,
+          p.shortIntro,
+          p.description,
+          p.address,
+          p.lat,
+          p.lng,
+          `${p.lat}, ${p.lng}`,
+          p.image,
+          JSON.stringify(p.gallery),
+          Boolean(p.featured),
+          now,
+          now,
+        ]
       );
     }
   }
 
-  // 11. Normalize clean place slugs & non-destructively backfill place_images and place_content_sections
-  const slugUpgrades: Array<[string, string]> = [
-    ["chaqchan-mosque-khaplu", "chaqchan-mosque"],
-    ["saling-village-khaplu", "saling"],
-    ["thoqsi-khar-khaplu", "thoqsi-khar"],
-    ["haldi-cones-khaplu", "haldi-cones"],
-    ["shangrila-resort-skardu", "shangrila-resort"],
-    ["satpara-lake-skardu", "satpara-lake"],
-    ["shigar-fort-fong-khar", "shigar-fort"],
-    ["ambriq-mosque-shigar", "ambriq-mosque"],
-    ["altit-fort-hunza", "altit-fort"],
-    ["baltit-fort-hunza", "baltit-fort"],
-    ["attabad-lake-hunza", "attabad-lake"],
-    ["passu-cones-hunza", "passu-cones"],
-    ["kargah-buddha-gilgit", "kargah-buddha"],
-    ["naltar-lakes-gilgit", "naltar-lakes"],
-    ["hopar-glacier-nagar", "hopar-glacier"],
-    ["rama-lake-meadows-astore", "rama-meadows-lake"],
-    ["phander-lake-ghizer", "phander-lake"],
-    ["hushe-valley-ghanche", "hushe-valley"],
-    ["fairy-meadows-diamer", "fairy-meadows"],
-  ];
-  const checkSlugExists = db.prepare(`SELECT id FROM places WHERE slug = ?`);
-  const updateSlugStmt = db.prepare(`UPDATE places SET slug = ? WHERE slug = ?`);
-  for (const [oldSlug, newSlug] of slugUpgrades) {
-    if (!checkSlugExists.get(newSlug)) {
-      updateSlugStmt.run(newSlug, oldSlug);
-    }
-  }
-
-  const allPlacesRows = db
-    .prepare(
-      `SELECT p.*, d.name AS destination_name FROM places p LEFT JOIN destinations d ON d.id = p.destination_id`
-    )
-    .all() as Array<Record<string, unknown>>;
-
-  const countImagesStmt = db.prepare(`SELECT COUNT(*) AS cnt FROM place_images WHERE place_id = ?`);
-  const insertPlaceImage = db.prepare(`
-    INSERT INTO place_images (
-      id, place_id, image_url, thumbnail_url, caption, alt_text, is_cover, display_order, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const countSectionsStmt = db.prepare(`SELECT COUNT(*) AS cnt FROM place_content_sections WHERE place_id = ?`);
-  const insertPlaceSection = db.prepare(`
-    INSERT INTO place_content_sections (
-      id, place_id, heading, content, image_url, image_caption, section_order, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  // 11. Backfill place_images & place_content_sections non-destructively
+  const allPlacesRows = await db.query<{
+    id: string;
+    name: string;
+    slug: string;
+    description: string;
+    address: string | null;
+    featured_image: string | null;
+    gallery_json: unknown;
+    destination_name: string | null;
+  }>(
+    `SELECT p.id, p.name, p.slug, p.description, p.address, p.featured_image, p.gallery_json, d.name AS destination_name
+     FROM public.places p
+     LEFT JOIN public.destinations d ON d.id = p.destination_id`
+  );
 
   const richPlaceDefaults: Record<
     string,
@@ -1667,40 +1785,45 @@ function seedIfEmpty(db: DatabaseSync) {
     },
   };
 
-  const updateMetaStmt = db.prepare(
-    `UPDATE places SET best_time_to_visit = COALESCE(NULLIF(best_time_to_visit, ''), ?), visitor_information = COALESCE(NULLIF(visitor_information, ''), ?) WHERE id = ?`
-  );
-
   for (const row of allPlacesRows) {
-    const placeId = String(row.id);
-    const placeName = String(row.name || "Place");
-    const placeSlug = String(row.slug || "");
-    const destName = String(row.destination_name || "Gilgit-Baltistan");
-    const featuredImg = String(row.featured_image || "/images/dest-hunza.jpg");
+    const placeId = row.id;
+    const placeName = row.name || "Place";
+    const placeSlug = row.slug || "";
+    const destName = row.destination_name || "Gilgit-Baltistan";
+    const featuredImg = row.featured_image || "/images/dest-hunza.jpg";
 
-    const imgCount = (countImagesStmt.get(placeId) as { cnt: number }).cnt;
-    if (imgCount === 0) {
-      let galleryArr: string[] = [];
-      try {
-        const parsed = JSON.parse(String(row.gallery_json || "[]"));
-        if (Array.isArray(parsed)) galleryArr = parsed.map(String).filter(Boolean);
-      } catch {
-        galleryArr = [];
-      }
-      const uniqueImgs = Array.from(new Set([featuredImg, ...galleryArr].filter(Boolean)));
-      uniqueImgs.forEach((imgUrl, idx) => {
-        insertPlaceImage.run(
-          crypto.randomUUID(),
-          placeId,
-          imgUrl,
-          imgUrl,
-          idx === 0 ? `${placeName} main view` : `${placeName} gallery view ${idx + 1}`,
-          `${placeName} in ${destName}, Gilgit-Baltistan`,
-          idx === 0 ? 1 : 0,
-          idx,
-          now
+    const imgCountRow = await db.queryOne<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM public.place_images WHERE place_id = $1`,
+      [placeId]
+    );
+    if ((imgCountRow?.cnt ?? 0) === 0) {
+      const galleryArr = Array.isArray(row.gallery_json)
+        ? row.gallery_json.map(String).filter(Boolean)
+        : [];
+      const uniqueImgs = Array.from(
+        new Set([featuredImg, ...galleryArr].filter(Boolean))
+      );
+      for (let idx = 0; idx < uniqueImgs.length; idx++) {
+        const imgUrl = uniqueImgs[idx];
+        await db.execute(
+          `INSERT INTO public.place_images (
+            id, place_id, image_url, thumbnail_url, caption, alt_text, is_cover, display_order, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [
+            crypto.randomUUID(),
+            placeId,
+            imgUrl,
+            imgUrl,
+            idx === 0
+              ? `${placeName} main view`
+              : `${placeName} gallery view ${idx + 1}`,
+            `${placeName} in ${destName}, Gilgit-Baltistan`,
+            idx === 0,
+            idx,
+            now,
+          ]
         );
-      });
+      }
     }
 
     const richMeta = richPlaceDefaults[placeSlug];
@@ -1710,52 +1833,96 @@ function seedIfEmpty(db: DatabaseSync) {
     const defaultVisitorInfo =
       richMeta?.visitorInfo ||
       `Accessible from ${destName} town center. Carry warm layers for high-altitude evenings, wear comfortable walking footwear, and check local weather or road advisories prior to departure.`;
-    updateMetaStmt.run(defaultBestTime, defaultVisitorInfo, placeId);
+    await db.execute(
+      `UPDATE public.places
+       SET best_time_to_visit = COALESCE(NULLIF(best_time_to_visit, ''), $1),
+           visitor_information = COALESCE(NULLIF(visitor_information, ''), $2)
+       WHERE id = $3`,
+      [defaultBestTime, defaultVisitorInfo, placeId]
+    );
 
-    const secCount = (countSectionsStmt.get(placeId) as { cnt: number }).cnt;
-    if (secCount === 0) {
+    const secCountRow = await db.queryOne<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM public.place_content_sections WHERE place_id = $1`,
+      [placeId]
+    );
+    if ((secCountRow?.cnt ?? 0) === 0) {
       const sectionsToInsert = richMeta?.sections ?? [
         {
           heading: "Historical & Cultural Background",
-          content: `<p>${String(row.description || `${placeName} is an iconic destination in ${destName}, Gilgit-Baltistan.`)}</p><p>Visitors traveling through <strong>${destName}</strong> appreciate ${placeName} for its authentic alpine scenery, local heritage, and welcoming mountain hospitality.</p>`,
+          content: `<p>${row.description || `${placeName} is an iconic destination in ${destName}, Gilgit-Baltistan.`}</p><p>Visitors traveling through <strong>${destName}</strong> appreciate ${placeName} for its authentic alpine scenery, local heritage, and welcoming mountain hospitality.</p>`,
         },
         {
           heading: "Visitor Tips & Local Access",
-          content: `<p>Located at <strong>${String(row.address || destName)}</strong>, ${placeName} is best explored early in the morning or during golden hour for clear views and gentle lighting.</p>`,
+          content: `<p>Located at <strong>${row.address || destName}</strong>, ${placeName} is best explored early in the morning or during golden hour for clear views and gentle lighting.</p>`,
         },
       ];
-      sectionsToInsert.forEach((sec, idx) => {
-        insertPlaceSection.run(
-          crypto.randomUUID(),
-          placeId,
-          sec.heading,
-          sec.content,
-          sec.imageUrl ?? null,
-          sec.imageCaption ?? null,
-          idx,
-          now,
-          now
+      for (let idx = 0; idx < sectionsToInsert.length; idx++) {
+        const sec = sectionsToInsert[idx];
+        await db.execute(
+          `INSERT INTO public.place_content_sections (
+            id, place_id, heading, content, image_url, image_caption, section_order, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [
+            crypto.randomUUID(),
+            placeId,
+            sec.heading,
+            sec.content,
+            sec.imageUrl ?? null,
+            sec.imageCaption ?? null,
+            idx,
+            now,
+            now,
+          ]
         );
-      });
+      }
     }
   }
 }
 
-const globalForDb = globalThis as { __exploregb_sqlite?: DatabaseSync };
+const globalForDb = globalThis as {
+  __exploregb_pg_pool?: Pool;
+  __exploregb_init_promise?: Promise<void>;
+};
 
-export function getDb(): DatabaseSync {
-  if (!globalForDb.__exploregb_sqlite) {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    const db = new DatabaseSync(DB_PATH);
-    initSchema(db);
-    seedIfEmpty(db);
-    globalForDb.__exploregb_sqlite = db;
+function getPool(): Pool {
+  if (globalForDb.__exploregb_pg_pool) {
+    return globalForDb.__exploregb_pg_pool;
   }
-  return globalForDb.__exploregb_sqlite;
+
+  configurePgTypes();
+  const connectionString =
+    process.env.DATABASE_URL?.trim() ||
+    process.env.POSTGRES_URL?.trim() ||
+    process.env.POSTGRES_PRISMA_URL?.trim() ||
+    process.env.DIRECT_URL?.trim() ||
+    process.env.POSTGRES_URL_NON_POOLING?.trim() ||
+    "";
+
+  if (!connectionString) {
+    throw new Error(
+      "DATABASE_URL (or POSTGRES_URL / DIRECT_URL) environment variable is required to connect to PostgreSQL. Copy .env.example to .env.local and add your Supabase connection string."
+    );
+  }
+
+  const pool = new Pool(buildPoolConfig(connectionString));
+  globalForDb.__exploregb_pg_pool = pool;
+  return pool;
 }
 
-export function getDbFilePath(): string {
-  return DB_PATH;
+export async function getDb(): Promise<PgDb> {
+  const pool = getPool();
+  const db = createClientWrapper(pool, pool);
+
+  if (!globalForDb.__exploregb_init_promise) {
+    globalForDb.__exploregb_init_promise = (async () => {
+      await ensureSchema(db);
+      await seedIfEmpty(db);
+    })().catch((err) => {
+      globalForDb.__exploregb_init_promise = undefined;
+      throw err;
+    });
+  }
+
+  await globalForDb.__exploregb_init_promise;
+  return db;
 }

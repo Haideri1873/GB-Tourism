@@ -16,14 +16,14 @@ async function LivePackageDetailLoader({
 }) {
   await connection();
   const { slug } = await params;
-  const liveTour = getLiveTourBySlug(slug);
+  const liveTour = await getLiveTourBySlug(slug);
   if (!liveTour) {
     const fallback = tourPackages.find((p) => p.slug === slug);
     if (!fallback) notFound();
     return <PackageDetailClient pkg={fallback} />;
   }
 
-  incrementTourView(slug);
+  await incrementTourView(slug);
   return <PackageDetailClient pkg={liveTour} />;
 }
 

@@ -13,24 +13,32 @@ export async function POST(request: NextRequest) {
 
   const token = typeof body.token === "string" ? body.token.trim() : "";
   if (!token) {
-    return NextResponse.json({ error: "Verification token required" }, { status: 400 });
+    return NextResponse.json(
+      { error: "Verification token required" },
+      { status: 400 }
+    );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const tokenHash = hashToken(token);
-  const user = db
-    .prepare(`SELECT id, email FROM admin_users WHERE verification_token = ? LIMIT 1`)
-    .get(tokenHash) as { id: string; email: string } | undefined;
+  const user = await db.queryOne<{ id: string; email: string }>(
+    `SELECT id, email FROM public.admin_users WHERE verification_token = $1 LIMIT 1`,
+    [tokenHash]
+  );
 
   if (!user) {
-    return NextResponse.json({ error: "Invalid verification token" }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid verification token" },
+      { status: 400 }
+    );
   }
 
-  db.prepare(
-    `UPDATE admin_users SET email_verified = 1, verification_token = NULL, updated_at = ? WHERE id = ?`
-  ).run(new Date().toISOString(), user.id);
+  await db.execute(
+    `UPDATE public.admin_users SET email_verified = TRUE, verification_token = NULL, updated_at = $1 WHERE id = $2`,
+    [new Date().toISOString(), user.id]
+  );
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: user.id,
     adminEmail: user.email,
     action: "VERIFY_EMAIL",

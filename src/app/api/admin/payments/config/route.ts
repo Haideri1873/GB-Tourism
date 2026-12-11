@@ -12,7 +12,7 @@ export async function GET(request: NextRequest) {
   if (!auth.ok) return auth.response;
 
   return NextResponse.json({
-    config: getPaymentGatewayConfig(),
+    config: await getPaymentGatewayConfig(),
     capabilities: getGatewayCapabilities(),
   });
 }
@@ -28,7 +28,7 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  const current = getPaymentGatewayConfig();
+  const current = await getPaymentGatewayConfig();
   const s = (k: string, max = 160) =>
     body[k] !== undefined
       ? sanitizeText(body[k], max)
@@ -61,17 +61,18 @@ export async function PUT(request: NextRequest) {
     taxPercent: Number.isFinite(taxRaw) ? Math.min(Math.max(taxRaw, 0), 30) : 0,
   };
 
-  const db = getDb();
+  const db = await getDb();
   const now = new Date().toISOString();
-  db.prepare(
+  await db.execute(
     `
-    INSERT INTO website_settings (key, value_json, updated_at)
-    VALUES ('payment_gateway', ?, ?)
-    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-  `
-  ).run(JSON.stringify(updated), now);
+    INSERT INTO public.website_settings (key, value_json, updated_at)
+    VALUES ('payment_gateway', $1::jsonb, $2)
+    ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at
+  `,
+    [JSON.stringify(updated), now]
+  );
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "UPDATE_PAYMENT_GATEWAY_CONFIG",

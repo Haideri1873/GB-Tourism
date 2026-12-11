@@ -35,21 +35,30 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Valid email required" }, { status: 400 });
   }
 
-  const db = getDb();
-  const user = db
-    .prepare(`SELECT id, email FROM admin_users WHERE email = ?`)
-    .get(email) as { id: string; email: string } | undefined;
+  const db = await getDb();
+  const user = await db.queryOne<{ id: string; email: string }>(
+    `SELECT id, email FROM public.admin_users WHERE email = $1`,
+    [email]
+  );
 
   if (user) {
     const rawToken = generateOpaqueToken();
     const now = new Date();
     const expiresAt = new Date(now.getTime() + 30 * 60 * 1000).toISOString();
 
-    db.prepare(
-      `INSERT INTO password_resets (id, admin_id, token_hash, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)`
-    ).run(crypto.randomUUID(), user.id, hashToken(rawToken), expiresAt, now.toISOString());
+    await db.execute(
+      `INSERT INTO public.password_resets (id, admin_id, token_hash, expires_at, used, created_at)
+       VALUES ($1, $2, $3, $4, FALSE, $5)`,
+      [
+        crypto.randomUUID(),
+        user.id,
+        hashToken(rawToken),
+        expiresAt,
+        now.toISOString(),
+      ]
+    );
 
-    recordAuditLog({
+    await recordAuditLog({
       adminId: user.id,
       adminEmail: user.email,
       action: "REQUEST_PASSWORD_RESET",
@@ -58,7 +67,6 @@ export async function POST(request: NextRequest) {
       request,
     });
 
-    // If SMTP is not configured, inform user clearly without leaking secret tokens in production
     const smtpConfigured = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER);
     return NextResponse.json({
       ok: true,
@@ -74,6 +82,7 @@ export async function POST(request: NextRequest) {
 
   return NextResponse.json({
     ok: true,
-    message: "If an account exists for that email, reset instructions have been sent.",
+    message:
+      "If an account exists for that email, reset instructions have been sent.",
   });
 }

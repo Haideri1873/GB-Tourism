@@ -470,10 +470,10 @@ export function SecurityAuditModule({ darkMode }: { darkMode: boolean }) {
             <RefreshCw className="w-4 h-4" /> Refresh
           </button>
           <a
-            href="/api/admin/users?backup=sqlite"
+            href="/api/admin/users?backup=json"
             className="flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
           >
-            <Download className="w-4 h-4" /> Download SQLite Backup (.db)
+            <Download className="w-4 h-4" /> Download Database Backup (.json)
           </a>
         </div>
       </div>

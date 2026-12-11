@@ -1,9 +1,7 @@
-import fs from "node:fs";
-import path from "node:path";
-import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
 import { createNotification, getClientIp, recordAuditLog } from "@/lib/auth";
+import { uploadPrivateReceiptFile } from "@/lib/mediaStorage";
 import {
   ALLOWED_UPLOAD_MIME,
   checkRateLimit,
@@ -51,7 +49,10 @@ export async function POST(request: NextRequest) {
     try {
       body = await request.json();
     } catch {
-      return NextResponse.json({ error: "Invalid request payload" }, { status: 400 });
+      return NextResponse.json(
+        { error: "Invalid request payload" },
+        { status: 400 }
+      );
     }
     referenceCode = sanitizeText(body.referenceCode, 40);
     gateway = sanitizeText(body.gateway, 40);
@@ -76,31 +77,31 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const db = getDb();
-  const booking = db
-    .prepare(
-      `
-      SELECT b.id as booking_id, b.item_title, b.total_price, b.booking_status,
-             p.id as payment_id, p.payment_status
-      FROM bookings b
-      JOIN payments p ON p.booking_id = b.id
-      WHERE b.reference_code = ?
-      LIMIT 1
+  const db = await getDb();
+  const booking = await db.queryOne<{
+    booking_id: string;
+    item_title: string;
+    total_price: number;
+    booking_status: string;
+    payment_id: string;
+    payment_status: string;
+  }>(
     `
-    )
-    .get(referenceCode) as
-    | {
-        booking_id: string;
-        item_title: string;
-        total_price: number;
-        booking_status: string;
-        payment_id: string;
-        payment_status: string;
-      }
-    | undefined;
+      SELECT b.id AS booking_id, b.item_title, b.total_price, b.booking_status,
+             p.id AS payment_id, p.payment_status
+      FROM public.bookings b
+      JOIN public.payments p ON p.booking_id = b.id
+      WHERE b.reference_code = $1
+      LIMIT 1
+    `,
+    [referenceCode]
+  );
 
   if (!booking) {
-    return NextResponse.json({ error: "Booking reference not found." }, { status: 404 });
+    return NextResponse.json(
+      { error: "Booking reference not found." },
+      { status: 404 }
+    );
   }
   if (booking.booking_status === "Cancelled") {
     return NextResponse.json(
@@ -115,7 +116,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  let proofUrl: string | null = null;
+  let storedProofRef: string | null = null;
+  let signedProofUrl: string | null = null;
+
   if (receiptFile) {
     const ext = ALLOWED_UPLOAD_MIME.has(receiptFile.type)
       ? MIME_TO_EXT[receiptFile.type]
@@ -140,43 +143,55 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const receiptDir = path.join(process.cwd(), "public", "uploads", "receipts");
-    if (!fs.existsSync(receiptDir)) {
-      fs.mkdirSync(receiptDir, { recursive: true });
+    try {
+      const uploaded = await uploadPrivateReceiptFile({
+        buffer: buf,
+        mimeType: receiptFile.type,
+      });
+      storedProofRef = uploaded.storedRef;
+      signedProofUrl = uploaded.signedUrl;
+    } catch (err) {
+      return NextResponse.json(
+        {
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to upload receipt to Supabase Storage.",
+        },
+        { status: 500 }
+      );
     }
-    const fileName = `${Date.now()}-${crypto.randomBytes(6).toString("hex")}.${ext}`;
-    fs.writeFileSync(path.join(receiptDir, fileName), buf);
-    proofUrl = `/uploads/receipts/${fileName}`;
   }
 
-  db.prepare(
+  await db.execute(
     `
-    UPDATE payments
-    SET payment_method = ?,
-        gateway_provider = ?,
-        sender_account = ?,
-        customer_reference = ?,
-        proof_url = COALESCE(?, proof_url),
+    UPDATE public.payments
+    SET payment_method = $1,
+        gateway_provider = $2,
+        sender_account = $3,
+        customer_reference = $4,
+        proof_url = COALESCE($5, proof_url),
         verification_status = 'Submitted'
-    WHERE id = ?
-  `
-  ).run(
-    methodInfo.label,
-    methodInfo.provider,
-    senderAccount,
-    transactionId,
-    proofUrl,
-    booking.payment_id
+    WHERE id = $6
+  `,
+    [
+      methodInfo.label,
+      methodInfo.provider,
+      senderAccount,
+      transactionId,
+      storedProofRef,
+      booking.payment_id,
+    ]
   );
 
-  createNotification({
+  await createNotification({
     type: "payment_proof",
     title: "Payment Proof Submitted",
     message: `${referenceCode} (${methodInfo.provider}) TID: ${transactionId} — PKR ${booking.total_price.toLocaleString("en-US")}.`,
     link: "/admin?tab=payments",
   });
 
-  recordAuditLog({
+  await recordAuditLog({
     action: "SUBMIT_PAYMENT_PROOF",
     resourceType: "payment",
     resourceId: booking.payment_id,
@@ -187,6 +202,6 @@ export async function POST(request: NextRequest) {
   return NextResponse.json({
     ok: true,
     verificationStatus: "Submitted",
-    proofUrl,
+    proofUrl: signedProofUrl,
   });
 }

@@ -3,15 +3,22 @@ import { DEFAULT_PAYMENT_GATEWAY_SETTINGS, getDb } from "./db";
 
 export type PaymentGatewaySettings = typeof DEFAULT_PAYMENT_GATEWAY_SETTINGS;
 
-export function getPaymentGatewayConfig(): PaymentGatewaySettings {
-  const db = getDb();
-  const row = db
-    .prepare(`SELECT value_json FROM website_settings WHERE key = 'payment_gateway'`)
-    .get() as { value_json: string } | undefined;
+export async function getPaymentGatewayConfig(): Promise<PaymentGatewaySettings> {
+  const db = await getDb();
+  const row = await db.queryOne<{ value_json: unknown }>(
+    `SELECT value_json FROM public.website_settings WHERE key = 'payment_gateway'`
+  );
 
   if (!row) return DEFAULT_PAYMENT_GATEWAY_SETTINGS;
   try {
-    return { ...DEFAULT_PAYMENT_GATEWAY_SETTINGS, ...JSON.parse(row.value_json) };
+    const parsed =
+      typeof row.value_json === "string"
+        ? JSON.parse(row.value_json)
+        : row.value_json;
+    return {
+      ...DEFAULT_PAYMENT_GATEWAY_SETTINGS,
+      ...(typeof parsed === "object" && parsed !== null ? parsed : {}),
+    };
   } catch {
     return DEFAULT_PAYMENT_GATEWAY_SETTINGS;
   }

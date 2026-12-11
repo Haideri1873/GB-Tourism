@@ -9,9 +9,11 @@ async function DestinationsHubLoader({
   searchParams: Promise<{ q?: string; district?: string }>;
 }) {
   await connection();
-  const params = await searchParams;
-  const destinations = getLiveDestinations({ includeUnpublished: false });
-  const places = getLivePlaces({ includeDrafts: false });
+  const [params, destinations, places] = await Promise.all([
+    searchParams,
+    getLiveDestinations({ includeUnpublished: false }),
+    getLivePlaces({ includeDrafts: false }),
+  ]);
   const initialSearch = params.q?.trim() || params.district?.trim() || "";
 
   return (

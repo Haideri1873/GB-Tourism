@@ -5,7 +5,7 @@ import { getLiveHotels } from "@/lib/publicData";
 
 async function LiveHotelsLoader() {
   await connection();
-  const liveHotels = getLiveHotels();
+  const liveHotels = await getLiveHotels();
   return <HotelsClient liveHotels={liveHotels} />;
 }
 

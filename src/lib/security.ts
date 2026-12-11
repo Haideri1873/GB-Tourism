@@ -22,17 +22,25 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 // Session Token Signing (HMAC-SHA256)
 // ============================================================================
 function getSessionSecret(): string {
-  const envSecret = process.env.ADMIN_SESSION_SECRET;
+  const envSecret =
+    process.env.SESSION_SECRET || process.env.ADMIN_SESSION_SECRET;
   if (envSecret && envSecret.length >= 24) return envSecret;
   // Deterministic local fallback only when env var is unset in local dev
   const globalAny = globalThis as { __exploregb_dev_secret?: string };
   if (!globalAny.__exploregb_dev_secret) {
     globalAny.__exploregb_dev_secret = crypto
       .createHash("sha256")
-      .update(process.cwd() + "|exploregb-local-session-key")
+      .update("exploregb-local-dev-session-fallback")
       .digest("hex");
   }
   return globalAny.__exploregb_dev_secret;
+}
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_REGEX.test(value.trim());
 }
 
 export function generateOpaqueToken(): string {

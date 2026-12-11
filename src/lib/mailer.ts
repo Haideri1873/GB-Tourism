@@ -30,7 +30,7 @@ export function getMailCapabilities() {
   };
 }
 
-function recordEmailLog(entry: {
+async function recordEmailLog(entry: {
   recipientEmail: string;
   subject: string;
   templateType: string;
@@ -39,26 +39,27 @@ function recordEmailLog(entry: {
   provider: string;
   errorMessage?: string;
   htmlPreview: string;
-}) {
+}): Promise<void> {
   try {
-    const db = getDb();
-    db.prepare(
+    const db = await getDb();
+    await db.execute(
       `
-      INSERT INTO email_logs (
+      INSERT INTO public.email_logs (
         id, recipient_email, subject, template_type, related_ref, status, provider, error_message, html_preview, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `
-    ).run(
-      crypto.randomUUID(),
-      entry.recipientEmail,
-      entry.subject,
-      entry.templateType,
-      entry.relatedRef || null,
-      entry.status,
-      entry.provider,
-      entry.errorMessage || null,
-      entry.htmlPreview,
-      new Date().toISOString()
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    `,
+      [
+        crypto.randomUUID(),
+        entry.recipientEmail,
+        entry.subject,
+        entry.templateType,
+        entry.relatedRef || null,
+        entry.status,
+        entry.provider,
+        entry.errorMessage || null,
+        entry.htmlPreview,
+        new Date().toISOString(),
+      ]
     );
   } catch {
     // non-fatal logging failure
@@ -103,7 +104,7 @@ export async function sendTransactionalEmail(params: {
         html: params.html,
       });
 
-      recordEmailLog({
+      await recordEmailLog({
         recipientEmail: params.to,
         subject: params.subject,
         templateType: params.templateType,
@@ -116,7 +117,7 @@ export async function sendTransactionalEmail(params: {
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "SMTP delivery failed";
-      recordEmailLog({
+      await recordEmailLog({
         recipientEmail: params.to,
         subject: params.subject,
         templateType: params.templateType,
@@ -149,7 +150,7 @@ export async function sendTransactionalEmail(params: {
       });
       if (!res.ok) {
         const errBody = await res.text();
-        recordEmailLog({
+        await recordEmailLog({
           recipientEmail: params.to,
           subject: params.subject,
           templateType: params.templateType,
@@ -166,7 +167,7 @@ export async function sendTransactionalEmail(params: {
           error: errBody.slice(0, 300),
         };
       }
-      recordEmailLog({
+      await recordEmailLog({
         recipientEmail: params.to,
         subject: params.subject,
         templateType: params.templateType,
@@ -179,7 +180,7 @@ export async function sendTransactionalEmail(params: {
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Resend delivery failed";
-      recordEmailLog({
+      await recordEmailLog({
         recipientEmail: params.to,
         subject: params.subject,
         templateType: params.templateType,
@@ -194,7 +195,7 @@ export async function sendTransactionalEmail(params: {
   }
 
   // Neither SMTP nor Resend is configured yet -> log locally without pretending delivery
-  recordEmailLog({
+  await recordEmailLog({
     recipientEmail: params.to,
     subject: params.subject,
     templateType: params.templateType,
@@ -202,7 +203,7 @@ export async function sendTransactionalEmail(params: {
     status: "logged_unconfigured",
     provider: "none",
     errorMessage:
-      "Configure SMTP_HOST, SMTP_USER, SMTP_PASS (or RESEND_API_KEY) in .env.local for live inbox delivery.",
+      "Configure SMTP_HOST, SMTP_USER, SMTP_PASS (or RESEND_API_KEY) in Vercel environment variables for live inbox delivery.",
     htmlPreview: params.html,
   });
 

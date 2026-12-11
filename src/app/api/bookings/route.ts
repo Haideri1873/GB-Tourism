@@ -25,10 +25,12 @@ export async function POST(request: NextRequest) {
   const fullName = sanitizeText(body.fullName, 120);
   const email = validateEmail(body.email);
   const phone = sanitizeText(body.phone, 40);
-  const bookingType = body.type === "package" || body.type === "tour" ? "tour" : "hotel";
+  const bookingType =
+    body.type === "package" || body.type === "tour" ? "tour" : "hotel";
   const slug = sanitizeText(body.slug, 140);
   const rawTitle = sanitizeText(body.title, 180);
-  const travelDate = sanitizeText(body.checkIn, 30) || new Date().toISOString().slice(0, 10);
+  const travelDate =
+    sanitizeText(body.checkIn, 30) || new Date().toISOString().slice(0, 10);
   const guests = Math.min(Math.max(Number(body.guests) || 1, 1), 30);
   const nights = Math.min(Math.max(Number(body.nights) || 1, 1), 30);
 
@@ -39,38 +41,61 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const now = new Date().toISOString();
 
-  // Compute authoritative server-side price from DB (fallback to validated client unit price if room variant)
   let tourId: string | null = null;
   let hotelId: string | null = null;
   let itemTitle = rawTitle;
   let totalPrice = 0;
 
   if (bookingType === "tour") {
-    const tourRow = (slug
-      ? db.prepare(`SELECT id, title, price, discount_price, available_seats FROM tours WHERE slug = ?`).get(slug)
-      : db.prepare(`SELECT id, title, price, discount_price, available_seats FROM tours WHERE title = ?`).get(rawTitle)) as
-      | { id: string; title: string; price: number; discount_price: number | null; available_seats: number }
-      | undefined;
+    const tourRow = slug
+      ? await db.queryOne<{
+          id: string;
+          title: string;
+          price: number;
+          discount_price: number | null;
+          available_seats: number;
+        }>(
+          `SELECT id, title, price, discount_price, available_seats FROM public.tours WHERE slug = $1`,
+          [slug]
+        )
+      : await db.queryOne<{
+          id: string;
+          title: string;
+          price: number;
+          discount_price: number | null;
+          available_seats: number;
+        }>(
+          `SELECT id, title, price, discount_price, available_seats FROM public.tours WHERE title = $1`,
+          [rawTitle]
+        );
 
     if (tourRow) {
       if (tourRow.available_seats < guests) {
         return NextResponse.json(
-          { error: `Only ${tourRow.available_seats} seats remaining for ${tourRow.title}.` },
+          {
+            error: `Only ${tourRow.available_seats} seats remaining for ${tourRow.title}.`,
+          },
           { status: 409 }
         );
       }
       tourId = tourRow.id;
       itemTitle = tourRow.title;
-      const unitPrice = tourRow.discount_price && tourRow.discount_price > 0 ? tourRow.discount_price : tourRow.price;
+      const unitPrice =
+        tourRow.discount_price && tourRow.discount_price > 0
+          ? tourRow.discount_price
+          : tourRow.price;
       totalPrice = unitPrice * guests;
       const newSeats = Math.max(0, tourRow.available_seats - guests);
-      db.prepare(`UPDATE tours SET available_seats = ?, updated_at = ? WHERE id = ?`).run(newSeats, now, tourRow.id);
+      await db.execute(
+        `UPDATE public.tours SET available_seats = $1, updated_at = $2 WHERE id = $3`,
+        [newSeats, now, tourRow.id]
+      );
 
       if (newSeats <= 3) {
-        createNotification({
+        await createNotification({
           type: "low_availability",
           title: "Low Tour Availability",
           message: `${tourRow.title} has only ${newSeats} seats left.`,
@@ -82,11 +107,25 @@ export async function POST(request: NextRequest) {
       totalPrice = clientUnit * guests;
     }
   } else {
-    const hotelRow = (slug
-      ? db.prepare(`SELECT id, name, price_per_night, room_types_json FROM hotels WHERE slug = ?`).get(slug)
-      : db.prepare(`SELECT id, name, price_per_night, room_types_json FROM hotels WHERE name = ?`).get(rawTitle.split(" — ")[0])) as
-      | { id: string; name: string; price_per_night: number; room_types_json: string }
-      | undefined;
+    const hotelRow = slug
+      ? await db.queryOne<{
+          id: string;
+          name: string;
+          price_per_night: number;
+          room_types_json: unknown;
+        }>(
+          `SELECT id, name, price_per_night, room_types_json FROM public.hotels WHERE slug = $1`,
+          [slug]
+        )
+      : await db.queryOne<{
+          id: string;
+          name: string;
+          price_per_night: number;
+          room_types_json: unknown;
+        }>(
+          `SELECT id, name, price_per_night, room_types_json FROM public.hotels WHERE name = $1`,
+          [rawTitle.split(" — ")[0]]
+        );
 
     if (hotelRow) {
       hotelId = hotelRow.id;
@@ -94,9 +133,15 @@ export async function POST(request: NextRequest) {
       const roomPart = rawTitle.includes(" — ") ? rawTitle.split(" — ")[1] : null;
       if (roomPart) {
         try {
-          const rooms = JSON.parse(hotelRow.room_types_json) as { name: string; price: number }[];
+          const rooms = Array.isArray(hotelRow.room_types_json)
+            ? (hotelRow.room_types_json as { name: string; price: number }[])
+            : (JSON.parse(String(hotelRow.room_types_json || "[]")) as {
+                name: string;
+                price: number;
+              }[]);
           const matchedRoom = rooms.find((r) => r.name === roomPart);
-          if (matchedRoom && matchedRoom.price > 0) unitPrice = matchedRoom.price;
+          if (matchedRoom && matchedRoom.price > 0)
+            unitPrice = matchedRoom.price;
         } catch {
           // keep default hotel price
         }
@@ -108,48 +153,52 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  // Upsert customer record
-  let customer = db
-    .prepare(`SELECT id FROM customers WHERE email = ?`)
-    .get(email) as { id: string } | undefined;
+  let customer = await db.queryOne<{ id: string }>(
+    `SELECT id FROM public.customers WHERE email = $1`,
+    [email]
+  );
 
   if (!customer) {
     const custId = crypto.randomUUID();
-    db.prepare(
-      `INSERT INTO customers (id, full_name, email, phone, last_activity_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(custId, fullName, email, phone, now, now, now);
+    await db.execute(
+      `INSERT INTO public.customers (id, full_name, email, phone, last_activity_at, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [custId, fullName, email, phone, now, now, now]
+    );
     customer = { id: custId };
   } else {
-    db.prepare(
-      `UPDATE customers SET full_name = ?, phone = ?, last_activity_at = ?, updated_at = ? WHERE id = ?`
-    ).run(fullName, phone, now, now, customer.id);
+    await db.execute(
+      `UPDATE public.customers SET full_name = $1, phone = $2, last_activity_at = $3, updated_at = $4 WHERE id = $5`,
+      [fullName, phone, now, now, customer.id]
+    );
   }
 
   const bookingId = crypto.randomUUID();
   const referenceCode = `EGB-${crypto.randomInt(100000, 999999)}`;
 
-  db.prepare(
+  await db.execute(
     `
-    INSERT INTO bookings (
+    INSERT INTO public.bookings (
       id, reference_code, customer_id, booking_type, tour_id, hotel_id,
       item_title, travelers, nights, travel_date, total_price,
       booking_status, payment_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'Unpaid', ?, ?)
-  `
-  ).run(
-    bookingId,
-    referenceCode,
-    customer.id,
-    bookingType,
-    tourId,
-    hotelId,
-    itemTitle,
-    guests,
-    nights,
-    travelDate,
-    totalPrice,
-    now,
-    now
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Pending', 'Unpaid', $12, $13)
+  `,
+    [
+      bookingId,
+      referenceCode,
+      customer.id,
+      bookingType,
+      tourId,
+      hotelId,
+      itemTitle,
+      guests,
+      nights,
+      travelDate,
+      totalPrice,
+      now,
+      now,
+    ]
   );
 
   const gatewaySelected = sanitizeText(body.paymentMethod, 40);
@@ -165,25 +214,25 @@ export async function POST(request: NextRequest) {
     provider: "Manual",
   };
 
-  // Create linked payment record (Unpaid / Pending until settled or webhook-verified)
   const transactionRef = `TXN-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
-  db.prepare(
+  await db.execute(
     `
-    INSERT INTO payments (
+    INSERT INTO public.payments (
       id, booking_id, transaction_ref, amount, currency, payment_method, gateway_provider, payment_status, refund_status, verification_status, created_at
-    ) VALUES (?, ?, ?, ?, 'PKR', ?, ?, 'Pending', 'None', 'Unverified', ?)
-  `
-  ).run(
-    crypto.randomUUID(),
-    bookingId,
-    transactionRef,
-    totalPrice,
-    chosenPayment.label,
-    chosenPayment.provider,
-    now
+    ) VALUES ($1, $2, $3, $4, 'PKR', $5, $6, 'Pending', 'None', 'Unverified', $7)
+  `,
+    [
+      crypto.randomUUID(),
+      bookingId,
+      transactionRef,
+      totalPrice,
+      chosenPayment.label,
+      chosenPayment.provider,
+      now,
+    ]
   );
 
-  createNotification({
+  await createNotification({
     type: "new_booking",
     title: "New Booking Received",
     message: `${fullName} booked ${itemTitle} (${guests} guest${guests > 1 ? "s" : ""}) — PKR ${totalPrice.toLocaleString("en-US")}.`,

@@ -10,7 +10,7 @@ export async function GET(
   if (!auth.ok) return auth.response;
 
   const { id } = await context.params;
-  const place = getLivePlaceById(id);
+  const place = await getLivePlaceById(id);
   if (!place) {
     return NextResponse.json({ error: "Place not found" }, { status: 404 });
   }

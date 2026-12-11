@@ -9,6 +9,7 @@ import {
   retrieveStripeCheckoutSession,
 } from "@/lib/payments";
 import { sendPaymentReceiptEmail } from "@/lib/mailer";
+import { resolveReceiptProofUrl } from "@/lib/mediaStorage";
 
 function maskEmail(email: string): string {
   const parts = email.split("@");
@@ -33,27 +34,26 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const db = getDb();
-  const row = db
-    .prepare(
-      `
+  const db = await getDb();
+  const row = await db.queryOne<Record<string, unknown>>(
+    `
       SELECT
-        b.id as booking_id, b.reference_code, b.booking_type, b.item_title,
+        b.id AS booking_id, b.reference_code, b.booking_type, b.item_title,
         b.travelers, b.nights, b.travel_date, b.total_price, b.booking_status,
-        b.payment_status as booking_payment_status, b.created_at as booking_created_at,
-        c.full_name as customer_name, c.email as customer_email,
-        p.id as payment_id, p.transaction_ref, p.amount, p.currency,
+        b.payment_status AS booking_payment_status, b.created_at AS booking_created_at,
+        c.full_name AS customer_name, c.email AS customer_email,
+        p.id AS payment_id, p.transaction_ref, p.amount, p.currency,
         p.payment_method, p.payment_status, p.refund_status, p.gateway_provider,
         p.gateway_session_id, p.sender_account, p.customer_reference,
         p.proof_url, p.verification_status, p.webhook_verified, p.paid_at
-      FROM bookings b
-      JOIN customers c ON c.id = b.customer_id
-      LEFT JOIN payments p ON p.booking_id = b.id
-      WHERE b.reference_code = ?
+      FROM public.bookings b
+      JOIN public.customers c ON c.id = b.customer_id
+      LEFT JOIN public.payments p ON p.booking_id = b.id
+      WHERE b.reference_code = $1
       LIMIT 1
-    `
-    )
-    .get(ref) as Record<string, string | number | null> | undefined;
+    `,
+    [ref]
+  );
 
   if (!row) {
     return NextResponse.json(
@@ -62,7 +62,6 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  // Reconcile Stripe return session_id if webhook hasn't processed yet
   if (
     stripeSessionId &&
     row.payment_status !== "Paid" &&
@@ -75,28 +74,30 @@ export async function GET(request: NextRequest) {
       verified.clientReferenceId === ref
     ) {
       const now = new Date().toISOString();
-      db.prepare(
+      await db.execute(
         `
-        UPDATE payments
+        UPDATE public.payments
         SET payment_status = 'Paid',
             verification_status = 'Verified',
             gateway_provider = 'Stripe',
-            webhook_verified = 1,
-            paid_at = ?,
-            transaction_ref = COALESCE(NULLIF(?, ''), transaction_ref)
-        WHERE booking_id = ?
-      `
-      ).run(now, verified.paymentIntent || "", String(row.booking_id));
+            webhook_verified = TRUE,
+            paid_at = $1,
+            transaction_ref = COALESCE(NULLIF($2, ''), transaction_ref)
+        WHERE booking_id = $3
+      `,
+        [now, verified.paymentIntent || "", String(row.booking_id)]
+      );
 
-      db.prepare(
+      await db.execute(
         `
-        UPDATE bookings
+        UPDATE public.bookings
         SET payment_status = 'Paid',
             booking_status = CASE WHEN booking_status = 'Pending' THEN 'Confirmed' ELSE booking_status END,
-            updated_at = ?
-        WHERE id = ?
-      `
-      ).run(now, String(row.booking_id));
+            updated_at = $1
+        WHERE id = $2
+      `,
+        [now, String(row.booking_id)]
+      );
 
       row.payment_status = "Paid";
       row.booking_payment_status = "Paid";
@@ -104,7 +105,7 @@ export async function GET(request: NextRequest) {
       row.paid_at = now;
       if (row.booking_status === "Pending") row.booking_status = "Confirmed";
 
-      createNotification({
+      await createNotification({
         type: "payment_success",
         title: "Stripe Payment Completed",
         message: `Booking ${ref} (${row.item_title}) paid online via Stripe.`,
@@ -115,7 +116,9 @@ export async function GET(request: NextRequest) {
           to: String(row.customer_email),
           customerName: String(row.customer_name || "Traveler"),
           referenceCode: ref,
-          transactionRef: String(verified.paymentIntent || row.transaction_ref || ""),
+          transactionRef: String(
+            verified.paymentIntent || row.transaction_ref || ""
+          ),
           itemTitle: String(row.item_title),
           amount: Number(row.total_price),
           paymentMethod: "Online Card (Stripe)",
@@ -123,7 +126,7 @@ export async function GET(request: NextRequest) {
           receiptUrl: `${request.nextUrl.origin}/checkout/${encodeURIComponent(ref)}`,
         });
       }
-      recordAuditLog({
+      await recordAuditLog({
         action: "STRIPE_SESSION_VERIFIED",
         resourceType: "payment",
         resourceId: String(row.payment_id || row.booking_id),
@@ -133,8 +136,11 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  const config = getPaymentGatewayConfig();
+  const config = await getPaymentGatewayConfig();
   const capabilities = getGatewayCapabilities();
+  const resolvedProofUrl = await resolveReceiptProofUrl(
+    typeof row.proof_url === "string" ? row.proof_url : null
+  );
 
   return NextResponse.json({
     checkout: {
@@ -156,7 +162,7 @@ export async function GET(request: NextRequest) {
       verificationStatus: row.verification_status || "Unverified",
       customerReference: row.customer_reference || "",
       senderAccount: row.sender_account || "",
-      proofUrl: row.proof_url || null,
+      proofUrl: resolvedProofUrl,
       paidAt: row.paid_at,
     },
     gatewayConfig: {
@@ -200,32 +206,29 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const db = getDb();
-  const row = db
-    .prepare(
-      `
-      SELECT b.id as booking_id, b.reference_code, b.item_title, b.total_price,
-             b.booking_status, c.email as customer_email, p.id as payment_id,
-             p.payment_status
-      FROM bookings b
-      JOIN customers c ON c.id = b.customer_id
-      LEFT JOIN payments p ON p.booking_id = b.id
-      WHERE b.reference_code = ?
-      LIMIT 1
+  const db = await getDb();
+  const row = await db.queryOne<{
+    booking_id: string;
+    reference_code: string;
+    item_title: string;
+    total_price: number;
+    booking_status: string;
+    customer_email: string;
+    payment_id: string | null;
+    payment_status: string | null;
+  }>(
     `
-    )
-    .get(referenceCode) as
-    | {
-        booking_id: string;
-        reference_code: string;
-        item_title: string;
-        total_price: number;
-        booking_status: string;
-        customer_email: string;
-        payment_id: string | null;
-        payment_status: string | null;
-      }
-    | undefined;
+      SELECT b.id AS booking_id, b.reference_code, b.item_title, b.total_price,
+             b.booking_status, c.email AS customer_email, p.id AS payment_id,
+             p.payment_status
+      FROM public.bookings b
+      JOIN public.customers c ON c.id = b.customer_id
+      LEFT JOIN public.payments p ON p.booking_id = b.id
+      WHERE b.reference_code = $1
+      LIMIT 1
+    `,
+    [referenceCode]
+  );
 
   if (!row) {
     return NextResponse.json({ error: "Booking not found." }, { status: 404 });
@@ -243,7 +246,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const config = getPaymentGatewayConfig();
+  const config = await getPaymentGatewayConfig();
 
   if (gateway === "stripe") {
     if (!config.stripeEnabled) {
@@ -266,9 +269,10 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: session.error }, { status: 503 });
     }
 
-    db.prepare(
-      `UPDATE payments SET payment_method = 'Online Card (Stripe)', gateway_provider = 'Stripe', gateway_session_id = ? WHERE booking_id = ?`
-    ).run(session.id, row.booking_id);
+    await db.execute(
+      `UPDATE public.payments SET payment_method = 'Online Card (Stripe)', gateway_provider = 'Stripe', gateway_session_id = $1 WHERE booking_id = $2`,
+      [session.id, row.booking_id]
+    );
 
     return NextResponse.json({
       ok: true,
@@ -286,9 +290,10 @@ export async function POST(request: NextRequest) {
   };
   const chosen = methodLabels[gateway];
 
-  db.prepare(
-    `UPDATE payments SET payment_method = ?, gateway_provider = ? WHERE booking_id = ?`
-  ).run(chosen.label, chosen.provider, row.booking_id);
+  await db.execute(
+    `UPDATE public.payments SET payment_method = $1, gateway_provider = $2 WHERE booking_id = $3`,
+    [chosen.label, chosen.provider, row.booking_id]
+  );
 
   return NextResponse.json({
     ok: true,

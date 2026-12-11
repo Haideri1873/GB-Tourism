@@ -16,7 +16,7 @@ import {
 } from "@/lib/security";
 
 export async function GET() {
-  return NextResponse.json({ needsSetup: !hasAnyAdminUser() });
+  return NextResponse.json({ needsSetup: !(await hasAnyAdminUser()) });
 }
 
 export async function POST(request: NextRequest) {
@@ -24,7 +24,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid origin" }, { status: 403 });
   }
 
-  if (hasAnyAdminUser()) {
+  if (await hasAnyAdminUser()) {
     return NextResponse.json(
       { error: "Admin setup is already complete. Please sign in." },
       { status: 403 }
@@ -44,28 +44,32 @@ export async function POST(request: NextRequest) {
 
   if (!fullName || !email || password.length < 8) {
     return NextResponse.json(
-      { error: "Full name, valid email, and strong password (min 8 chars) are required." },
+      {
+        error:
+          "Full name, valid email, and strong password (min 8 chars) are required.",
+      },
       { status: 400 }
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const now = new Date().toISOString();
   const adminId = crypto.randomUUID();
 
-  db.prepare(
+  await db.execute(
     `
-    INSERT INTO admin_users (
+    INSERT INTO public.admin_users (
       id, email, full_name, password_hash, role_id, is_active, email_verified,
       two_factor_enabled, failed_attempts, last_login_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'super_admin', 1, 1, 0, 0, ?, ?, ?)
-  `
-  ).run(adminId, email, fullName, hashPassword(password), now, now, now);
+    ) VALUES ($1, $2, $3, $4, 'super_admin', TRUE, TRUE, FALSE, 0, $5, $6, $7)
+  `,
+    [adminId, email, fullName, hashPassword(password), now, now, now]
+  );
 
   const rawToken = generateOpaqueToken();
-  const expiresAt = createAdminSession(adminId, rawToken, request);
+  const expiresAt = await createAdminSession(adminId, rawToken, request);
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId,
     adminEmail: email,
     action: "BOOTSTRAP_SUPER_ADMIN",

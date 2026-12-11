@@ -4,7 +4,7 @@ import { getLiveCmsSettings } from "@/lib/publicData";
 
 export default async function robots(): Promise<MetadataRoute.Robots> {
   await connection();
-  const cms = getLiveCmsSettings();
+  const cms = await getLiveCmsSettings();
   const baseUrl = (cms.seo?.canonicalBase || "https://exploregb.pk").replace(/\/+$/, "");
   const allowAll = cms.seo?.robotsAllowAll !== false;
 

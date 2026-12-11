@@ -7,170 +7,148 @@ export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request, "overview:read");
   if (!auth.ok) return auth.response;
 
-  const db = getDb();
+  const db = await getDb();
   const format = request.nextUrl.searchParams.get("format");
 
-  const totalVisitors = (
-    db.prepare(`SELECT COUNT(*) as c FROM page_views`).get() as { c: number }
-  ).c;
-  const totalBookings = (
-    db.prepare(`SELECT COUNT(*) as c FROM bookings`).get() as { c: number }
-  ).c;
-  const pendingBookings = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM bookings WHERE booking_status = 'Pending'`)
-      .get() as { c: number }
-  ).c;
-  const confirmedBookings = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM bookings WHERE booking_status = 'Confirmed'`)
-      .get() as { c: number }
-  ).c;
-  const cancelledBookings = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM bookings WHERE booking_status = 'Cancelled'`)
-      .get() as { c: number }
-  ).c;
-  const completedBookings = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM bookings WHERE booking_status = 'Completed'`)
-      .get() as { c: number }
-  ).c;
-
-  const totalRevenue =
-    (
-      db
-        .prepare(
-          `SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE payment_status = 'Paid'`
-        )
-        .get() as { total: number }
-    ).total || 0;
-
-  const expectedRevenue =
-    (
-      db
-        .prepare(
-          `SELECT COALESCE(SUM(total_price), 0) as total FROM bookings WHERE booking_status != 'Cancelled'`
-        )
-        .get() as { total: number }
-    ).total || 0;
-
-  const totalCustomers = (
-    db.prepare(`SELECT COUNT(*) as c FROM customers`).get() as { c: number }
-  ).c;
-
-  const activeTours = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM tours WHERE is_published = 1`)
-      .get() as { c: number }
-  ).c;
-
-  const unreadInquiries = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM inquiries WHERE is_read = 0`)
-      .get() as { c: number }
-  ).c;
-
-  // Monthly revenue & bookings (last 6 months from real bookings/payments)
-  const monthlyStats = db
-    .prepare(
+  const [
+    visitorsRow,
+    bookingsAgg,
+    paidRevRow,
+    customersRow,
+    activeToursRow,
+    unreadInquiriesRow,
+    monthlyStats,
+    dailyBookings,
+    mostViewedTours,
+    popularDestinations,
+    recentBookings,
+    recentActivities,
+    customerGrowth,
+  ] = await Promise.all([
+    db.queryOne<{ c: number }>(
+      `SELECT COUNT(*)::int AS c FROM public.page_views`
+    ),
+    db.queryOne<{
+      total: number;
+      pending: number;
+      confirmed: number;
+      cancelled: number;
+      completed: number;
+      expected: number;
+    }>(
+      `SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE booking_status = 'Pending')::int AS pending,
+        COUNT(*) FILTER (WHERE booking_status = 'Confirmed')::int AS confirmed,
+        COUNT(*) FILTER (WHERE booking_status = 'Cancelled')::int AS cancelled,
+        COUNT(*) FILTER (WHERE booking_status = 'Completed')::int AS completed,
+        COALESCE(SUM(CASE WHEN booking_status != 'Cancelled' THEN total_price ELSE 0 END), 0)::int AS expected
+       FROM public.bookings`
+    ),
+    db.queryOne<{ total: number }>(
+      `SELECT COALESCE(SUM(amount), 0)::int AS total FROM public.payments WHERE payment_status = 'Paid'`
+    ),
+    db.queryOne<{ c: number }>(
+      `SELECT COUNT(*)::int AS c FROM public.customers`
+    ),
+    db.queryOne<{ c: number }>(
+      `SELECT COUNT(*)::int AS c FROM public.tours WHERE is_published = TRUE`
+    ),
+    db.queryOne<{ c: number }>(
+      `SELECT COUNT(*)::int AS c FROM public.inquiries WHERE is_read = FALSE`
+    ),
+    db.query<{
+      month: string;
+      bookings: number;
+      bookedAmount: number;
+      paidRevenue: number;
+    }>(
       `
       SELECT
-        substr(created_at, 1, 7) as month,
-        COUNT(*) as bookings,
-        COALESCE(SUM(CASE WHEN booking_status != 'Cancelled' THEN total_price ELSE 0 END), 0) as bookedAmount,
-        COALESCE(SUM(CASE WHEN payment_status = 'Paid' THEN total_price ELSE 0 END), 0) as paidRevenue
-      FROM bookings
-      GROUP BY substr(created_at, 1, 7)
+        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM') AS month,
+        COUNT(*)::int AS bookings,
+        COALESCE(SUM(CASE WHEN booking_status != 'Cancelled' THEN total_price ELSE 0 END), 0)::int AS "bookedAmount",
+        COALESCE(SUM(CASE WHEN payment_status = 'Paid' THEN total_price ELSE 0 END), 0)::int AS "paidRevenue"
+      FROM public.bookings
+      GROUP BY to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM')
       ORDER BY month ASC
       LIMIT 12
     `
-    )
-    .all() as {
-    month: string;
-    bookings: number;
-    bookedAmount: number;
-    paidRevenue: number;
-  }[];
-
-  // Daily bookings (last 14 days)
-  const dailyBookings = db
-    .prepare(
+    ),
+    db.query<{ day: string; count: number; amount: number }>(
       `
-      SELECT substr(created_at, 1, 10) as day, COUNT(*) as count, COALESCE(SUM(total_price), 0) as amount
-      FROM bookings
-      GROUP BY substr(created_at, 1, 10)
+      SELECT
+        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+        COUNT(*)::int AS count,
+        COALESCE(SUM(total_price), 0)::int AS amount
+      FROM public.bookings
+      GROUP BY to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')
       ORDER BY day DESC
       LIMIT 14
     `
-    )
-    .all() as { day: string; count: number; amount: number }[];
-
-  // Most viewed tour packages
-  const mostViewedTours = db
-    .prepare(
+    ),
+    db.query<Record<string, unknown>>(
       `
       SELECT id, slug, title, destination, price, available_seats, view_count, rating
-      FROM tours
+      FROM public.tours
       ORDER BY view_count DESC, rating DESC
       LIMIT 6
     `
-    )
-    .all() as Record<string, unknown>[];
-
-  // Popular destinations (by booking references or rating)
-  const popularDestinations = db
-    .prepare(
+    ),
+    db.query<Record<string, unknown>>(
       `
       SELECT d.id, d.slug, d.name, d.region, d.rating,
-        (SELECT COUNT(*) FROM bookings b WHERE b.item_title LIKE '%' || d.name || '%') as booking_hits
-      FROM destinations d
-      WHERE d.is_published = 1
+        (SELECT COUNT(*)::int FROM public.bookings b WHERE b.item_title ILIKE '%' || d.name || '%') AS booking_hits
+      FROM public.destinations d
+      WHERE d.is_published = TRUE
       ORDER BY booking_hits DESC, d.rating DESC
       LIMIT 6
     `
-    )
-    .all() as Record<string, unknown>[];
-
-  // Recent bookings
-  const recentBookings = db
-    .prepare(
+    ),
+    db.query<Record<string, unknown>>(
       `
       SELECT b.id, b.reference_code, b.item_title, b.booking_type, b.travelers,
              b.total_price, b.booking_status, b.payment_status, b.travel_date, b.created_at,
-             c.full_name as customer_name, c.email as customer_email
-      FROM bookings b
-      JOIN customers c ON c.id = b.customer_id
+             c.full_name AS customer_name, c.email AS customer_email
+      FROM public.bookings b
+      JOIN public.customers c ON c.id = b.customer_id
       ORDER BY b.created_at DESC
       LIMIT 8
     `
-    )
-    .all() as Record<string, unknown>[];
-
-  // Recent customer activities (real inquiries, bookings, registrations, reviews)
-  const recentActivities = db
-    .prepare(
+    ),
+    db.query<{ kind: string; actor: string; detail: string; created_at: string }>(
       `
-      SELECT 'booking' as kind, c.full_name as actor, 'Booked ' || b.item_title as detail, b.created_at
-      FROM bookings b JOIN customers c ON c.id = b.customer_id
+      SELECT 'booking' AS kind, c.full_name AS actor, 'Booked ' || b.item_title AS detail, b.created_at
+      FROM public.bookings b JOIN public.customers c ON c.id = b.customer_id
       UNION ALL
-      SELECT 'inquiry' as kind, full_name as actor, 'Inquiry: ' || subject as detail, created_at
-      FROM inquiries
+      SELECT 'inquiry' AS kind, full_name AS actor, 'Inquiry: ' || subject AS detail, created_at
+      FROM public.inquiries
       UNION ALL
-      SELECT 'review' as kind, customer_name as actor, 'Submitted ' || rating || '★ review' as detail, created_at
-      FROM reviews
+      SELECT 'review' AS kind, customer_name AS actor, 'Submitted ' || rating::text || '★ review' AS detail, created_at
+      FROM public.reviews
       ORDER BY created_at DESC
       LIMIT 10
     `
-    )
-    .all() as { kind: string; actor: string; detail: string; created_at: string }[];
+    ),
+    db.query<{ month: string; count: number }>(
+      `SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM') AS month, COUNT(*)::int AS count
+       FROM public.customers
+       GROUP BY to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM')
+       ORDER BY month ASC`
+    ),
+  ]);
 
-  // Customer growth by month
-  const customerGrowth = db
-    .prepare(
-      `SELECT substr(created_at, 1, 7) as month, COUNT(*) as count FROM customers GROUP BY substr(created_at, 1, 7) ORDER BY month ASC`
-    )
-    .all() as { month: string; count: number }[];
+  const totalVisitors = visitorsRow?.c ?? 0;
+  const totalBookings = bookingsAgg?.total ?? 0;
+  const pendingBookings = bookingsAgg?.pending ?? 0;
+  const confirmedBookings = bookingsAgg?.confirmed ?? 0;
+  const cancelledBookings = bookingsAgg?.cancelled ?? 0;
+  const completedBookings = bookingsAgg?.completed ?? 0;
+  const expectedRevenue = bookingsAgg?.expected ?? 0;
+  const totalRevenue = paidRevRow?.total ?? 0;
+  const totalCustomers = customersRow?.c ?? 0;
+  const activeTours = activeToursRow?.c ?? 0;
+  const unreadInquiries = unreadInquiriesRow?.c ?? 0;
 
   const conversionRate =
     totalVisitors > 0
@@ -192,9 +170,7 @@ export async function GET(request: NextRequest) {
       ["Active Tour Packages", String(activeTours)],
       ["Booking Conversion Rate (%)", String(conversionRate)],
     ];
-    const csv = rows
-      .map((r) => r.map(escapeCsvCell).join(","))
-      .join("\n");
+    const csv = rows.map((r) => r.map(escapeCsvCell).join(",")).join("\n");
     return new NextResponse(csv, {
       headers: {
         "Content-Type": "text/csv; charset=utf-8",

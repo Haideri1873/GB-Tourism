@@ -25,32 +25,43 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const nowIso = new Date().toISOString();
-  const resetRow = db
-    .prepare(
-      `SELECT id, admin_id, expires_at, used FROM password_resets WHERE token_hash = ? LIMIT 1`
-    )
-    .get(hashToken(rawToken)) as
-    | { id: string; admin_id: string; expires_at: string; used: number }
-    | undefined;
+  const resetRow = await db.queryOne<{
+    id: string;
+    admin_id: string;
+    expires_at: string;
+    used: boolean;
+  }>(
+    `SELECT id, admin_id, expires_at, used FROM public.password_resets WHERE token_hash = $1 LIMIT 1`,
+    [hashToken(rawToken)]
+  );
 
-  if (!resetRow || resetRow.used === 1 || resetRow.expires_at <= nowIso) {
+  if (
+    !resetRow ||
+    resetRow.used ||
+    new Date(resetRow.expires_at).getTime() <= Date.now()
+  ) {
     return NextResponse.json(
       { error: "Invalid or expired password reset token." },
       { status: 400 }
     );
   }
 
-  db.prepare(
-    `UPDATE admin_users SET password_hash = ?, failed_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?`
-  ).run(hashPassword(newPassword), nowIso, resetRow.admin_id);
-  db.prepare(`UPDATE password_resets SET used = 1 WHERE id = ?`).run(resetRow.id);
-  db.prepare(`UPDATE admin_sessions SET revoked = 1 WHERE admin_id = ?`).run(
-    resetRow.admin_id
+  await db.execute(
+    `UPDATE public.admin_users SET password_hash = $1, failed_attempts = 0, locked_until = NULL, updated_at = $2 WHERE id = $3`,
+    [hashPassword(newPassword), nowIso, resetRow.admin_id]
+  );
+  await db.execute(
+    `UPDATE public.password_resets SET used = TRUE WHERE id = $1`,
+    [resetRow.id]
+  );
+  await db.execute(
+    `UPDATE public.admin_sessions SET revoked = TRUE WHERE admin_id = $1`,
+    [resetRow.admin_id]
   );
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: resetRow.admin_id,
     action: "COMPLETE_PASSWORD_RESET",
     resourceType: "admin_user",

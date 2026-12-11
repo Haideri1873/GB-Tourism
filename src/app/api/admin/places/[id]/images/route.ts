@@ -9,20 +9,25 @@ import {
 } from "@/lib/mediaStorage";
 import { getLivePlaceById } from "@/lib/publicData";
 import { revalidateDestinationCache } from "@/lib/revalidateCache";
-import { sanitizeText, sanitizeUrl } from "@/lib/security";
+import { isValidUuid, sanitizeText, sanitizeUrl } from "@/lib/security";
 
-function getPlaceContext(placeId: string) {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT p.id, p.name, p.slug, d.slug AS dest_slug
-       FROM places p
-       LEFT JOIN destinations d ON d.id = p.destination_id
-       WHERE p.id = ?`
-    )
-    .get(placeId) as
-    | { id: string; name: string; slug: string; dest_slug: string | null }
-    | undefined;
+async function getPlaceContext(placeId: string) {
+  const db = await getDb();
+  if (!isValidUuid(placeId)) {
+    return { db, place: undefined };
+  }
+  const row = await db.queryOne<{
+    id: string;
+    name: string;
+    slug: string;
+    dest_slug: string | null;
+  }>(
+    `SELECT p.id, p.name, p.slug, d.slug AS dest_slug
+     FROM public.places p
+     LEFT JOIN public.destinations d ON d.id = p.destination_id
+     WHERE p.id = $1`,
+    [placeId]
+  );
   return { db, place: row };
 }
 
@@ -34,7 +39,7 @@ export async function POST(
   if (!auth.ok) return auth.response;
 
   const { id: placeId } = await context.params;
-  const { db, place } = getPlaceContext(placeId);
+  const { db, place } = await getPlaceContext(placeId);
   if (!place) {
     return NextResponse.json({ error: "Place not found" }, { status: 404 });
   }
@@ -71,13 +76,21 @@ export async function POST(
 
     try {
       if (replaceImageId) {
-        const target = db
-          .prepare(
-            `SELECT * FROM place_images WHERE id = ? AND place_id = ?`
-          )
-          .get(replaceImageId, placeId) as
-          | { id: string; image_url: string; thumbnail_url: string | null; is_cover: number }
-          | undefined;
+        if (!isValidUuid(replaceImageId)) {
+          return NextResponse.json(
+            { error: "Target image record not found." },
+            { status: 404 }
+          );
+        }
+        const target = await db.queryOne<{
+          id: string;
+          image_url: string;
+          thumbnail_url: string | null;
+          is_cover: boolean;
+        }>(
+          `SELECT * FROM public.place_images WHERE id = $1 AND place_id = $2`,
+          [replaceImageId, placeId]
+        );
         if (!target) {
           return NextResponse.json(
             { error: "Target image record not found." },
@@ -96,28 +109,30 @@ export async function POST(
         const oldUrl = target.image_url;
         const oldThumb = target.thumbnail_url;
 
-        db.prepare(
-          `UPDATE place_images
-           SET image_url = ?, thumbnail_url = ?, alt_text = COALESCE(NULLIF(?, ''), alt_text)
-           WHERE id = ? AND place_id = ?`
-        ).run(saved.url, saved.url, altText, replaceImageId, placeId);
+        await db.execute(
+          `UPDATE public.place_images
+           SET image_url = $1, thumbnail_url = $2, alt_text = COALESCE(NULLIF($3, ''), alt_text)
+           WHERE id = $4 AND place_id = $5`,
+          [saved.url, saved.url, altText, replaceImageId, placeId]
+        );
 
         if (oldUrl && oldUrl !== saved.url) {
-          db.prepare(
-            `UPDATE place_content_sections SET image_url = ? WHERE place_id = ? AND image_url = ?`
-          ).run(saved.url, placeId, oldUrl);
+          await db.execute(
+            `UPDATE public.place_content_sections SET image_url = $1 WHERE place_id = $2 AND image_url = $3`,
+            [saved.url, placeId, oldUrl]
+          );
         }
 
-        syncPlaceImageColumns(db, placeId);
+        await syncPlaceImageColumns(db, placeId);
 
         if (oldUrl && oldUrl !== saved.url) {
-          safeDeleteUnreferencedUpload(db, oldUrl);
+          await safeDeleteUnreferencedUpload(db, oldUrl);
         }
         if (oldThumb && oldThumb !== oldUrl && oldThumb !== saved.url) {
-          safeDeleteUnreferencedUpload(db, oldThumb);
+          await safeDeleteUnreferencedUpload(db, oldThumb);
         }
 
-        recordAuditLog({
+        await recordAuditLog({
           adminId: auth.admin.id,
           adminEmail: auth.admin.email,
           action: "REPLACE_PLACE_IMAGE",
@@ -127,30 +142,23 @@ export async function POST(
           request,
         });
       } else {
-        const maxOrderRow = db
-          .prepare(
-            `SELECT COALESCE(MAX(display_order), -1) AS max_order FROM place_images WHERE place_id = ?`
-          )
-          .get(placeId) as { max_order: number };
-        let nextOrder = Number(maxOrderRow.max_order) + 1;
+        const maxOrderRow = await db.queryOne<{ max_order: number }>(
+          `SELECT COALESCE(MAX(display_order), -1)::int AS max_order FROM public.place_images WHERE place_id = $1`,
+          [placeId]
+        );
+        let nextOrder = Number(maxOrderRow?.max_order ?? -1) + 1;
 
-        const existingCover = db
-          .prepare(
-            `SELECT id FROM place_images WHERE place_id = ? AND is_cover = 1`
-          )
-          .get(placeId);
+        const existingCover = await db.queryOne(
+          `SELECT id FROM public.place_images WHERE place_id = $1 AND is_cover = TRUE`,
+          [placeId]
+        );
 
         if (makeCover) {
-          db.prepare(`UPDATE place_images SET is_cover = 0 WHERE place_id = ?`).run(
-            placeId
+          await db.execute(
+            `UPDATE public.place_images SET is_cover = FALSE WHERE place_id = $1`,
+            [placeId]
           );
         }
-
-        const insImg = db.prepare(
-          `INSERT INTO place_images (
-            id, place_id, image_url, thumbnail_url, caption, alt_text, is_cover, display_order, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        );
 
         for (let i = 0; i < files.length; i++) {
           const saved = await saveUploadedImageFile({
@@ -161,25 +169,28 @@ export async function POST(
             uploadedBy: auth.admin.id,
           });
           const isCover =
-            (makeCover && i === 0) || (!existingCover && !makeCover && i === 0)
-              ? 1
-              : 0;
-          insImg.run(
-            crypto.randomUUID(),
-            placeId,
-            saved.url,
-            saved.url,
-            caption || `${place.name}`,
-            altText || `${place.name} gallery photo`,
-            isCover,
-            nextOrder++,
-            now
+            (makeCover && i === 0) || (!existingCover && !makeCover && i === 0);
+          await db.execute(
+            `INSERT INTO public.place_images (
+              id, place_id, image_url, thumbnail_url, caption, alt_text, is_cover, display_order, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+            [
+              crypto.randomUUID(),
+              placeId,
+              saved.url,
+              saved.url,
+              caption || `${place.name}`,
+              altText || `${place.name} gallery photo`,
+              isCover,
+              nextOrder++,
+              now,
+            ]
           );
         }
 
-        syncPlaceImageColumns(db, placeId);
+        await syncPlaceImageColumns(db, placeId);
 
-        recordAuditLog({
+        await recordAuditLog({
           adminId: auth.admin.id,
           adminEmail: auth.admin.email,
           action: "UPLOAD_PLACE_IMAGES",
@@ -192,19 +203,20 @@ export async function POST(
     } catch (err) {
       return NextResponse.json(
         {
-          error:
-            err instanceof Error ? err.message : "Image upload failed.",
+          error: err instanceof Error ? err.message : "Image upload failed.",
         },
         { status: 400 }
       );
     }
   } else {
-    // JSON URL addition
     let body: Record<string, unknown>;
     try {
       body = await request.json();
     } catch {
-      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+      return NextResponse.json(
+        { error: "Invalid request body" },
+        { status: 400 }
+      );
     }
 
     const imageUrl = sanitizeUrl(body.imageUrl);
@@ -220,42 +232,44 @@ export async function POST(
     const makeCover = Boolean(body.isCover);
 
     if (makeCover) {
-      db.prepare(`UPDATE place_images SET is_cover = 0 WHERE place_id = ?`).run(
-        placeId
+      await db.execute(
+        `UPDATE public.place_images SET is_cover = FALSE WHERE place_id = $1`,
+        [placeId]
       );
     }
 
-    const existingCover = db
-      .prepare(`SELECT id FROM place_images WHERE place_id = ? AND is_cover = 1`)
-      .get(placeId);
-
-    const maxOrderRow = db
-      .prepare(
-        `SELECT COALESCE(MAX(display_order), -1) AS max_order FROM place_images WHERE place_id = ?`
-      )
-      .get(placeId) as { max_order: number };
-
-    db.prepare(
-      `INSERT INTO place_images (
-        id, place_id, image_url, thumbnail_url, caption, alt_text, is_cover, display_order, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      placeId,
-      imageUrl,
-      imageUrl,
-      caption || `${place.name}`,
-      altText,
-      makeCover || !existingCover ? 1 : 0,
-      Number(maxOrderRow.max_order) + 1,
-      now
+    const existingCover = await db.queryOne(
+      `SELECT id FROM public.place_images WHERE place_id = $1 AND is_cover = TRUE`,
+      [placeId]
     );
 
-    syncPlaceImageColumns(db, placeId);
+    const maxOrderRow = await db.queryOne<{ max_order: number }>(
+      `SELECT COALESCE(MAX(display_order), -1)::int AS max_order FROM public.place_images WHERE place_id = $1`,
+      [placeId]
+    );
+
+    await db.execute(
+      `INSERT INTO public.place_images (
+        id, place_id, image_url, thumbnail_url, caption, alt_text, is_cover, display_order, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        crypto.randomUUID(),
+        placeId,
+        imageUrl,
+        imageUrl,
+        caption || `${place.name}`,
+        altText,
+        makeCover || !existingCover,
+        Number(maxOrderRow?.max_order ?? -1) + 1,
+        now,
+      ]
+    );
+
+    await syncPlaceImageColumns(db, placeId);
   }
 
   revalidateDestinationCache(place.dest_slug, place.slug);
-  const updated = getLivePlaceById(placeId);
+  const updated = await getLivePlaceById(placeId);
   return NextResponse.json(
     { ok: true, images: updated?.images ?? [], place: updated },
     { status: 201 }
@@ -270,7 +284,7 @@ export async function PATCH(
   if (!auth.ok) return auth.response;
 
   const { id: placeId } = await context.params;
-  const { db, place } = getPlaceContext(placeId);
+  const { db, place } = await getPlaceContext(placeId);
   if (!place) {
     return NextResponse.json({ error: "Place not found" }, { status: 404 });
   }
@@ -282,39 +296,47 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  // Reorder gallery images cleanly
   if (Array.isArray(body.orderedIds)) {
-    const upd = db.prepare(
-      `UPDATE place_images SET display_order = ? WHERE id = ? AND place_id = ?`
-    );
-    body.orderedIds.forEach((imgId, index) => {
-      if (typeof imgId === "string" && imgId) {
-        upd.run(index, imgId, placeId);
+    for (let index = 0; index < body.orderedIds.length; index++) {
+      const imgId = body.orderedIds[index];
+      if (isValidUuid(imgId)) {
+        await db.execute(
+          `UPDATE public.place_images SET display_order = $1 WHERE id = $2 AND place_id = $3`,
+          [index, imgId, placeId]
+        );
       }
-    });
+    }
   }
 
-  // Set featured / main cover image
   if (typeof body.setCoverImageId === "string" && body.setCoverImageId) {
-    const coverTarget = db
-      .prepare(`SELECT id FROM place_images WHERE id = ? AND place_id = ?`)
-      .get(body.setCoverImageId, placeId);
+    if (!isValidUuid(body.setCoverImageId)) {
+      return NextResponse.json({ error: "Image not found" }, { status: 404 });
+    }
+    const coverTarget = await db.queryOne(
+      `SELECT id FROM public.place_images WHERE id = $1 AND place_id = $2`,
+      [body.setCoverImageId, placeId]
+    );
     if (!coverTarget) {
       return NextResponse.json({ error: "Image not found" }, { status: 404 });
     }
-    db.prepare(`UPDATE place_images SET is_cover = 0 WHERE place_id = ?`).run(
-      placeId
+    await db.execute(
+      `UPDATE public.place_images SET is_cover = FALSE WHERE place_id = $1`,
+      [placeId]
     );
-    db.prepare(
-      `UPDATE place_images SET is_cover = 1 WHERE id = ? AND place_id = ?`
-    ).run(body.setCoverImageId, placeId);
+    await db.execute(
+      `UPDATE public.place_images SET is_cover = TRUE WHERE id = $1 AND place_id = $2`,
+      [body.setCoverImageId, placeId]
+    );
   }
 
-  // Update metadata (caption / alt_text) for a single image
   if (typeof body.imageId === "string" && body.imageId) {
-    const existing = db
-      .prepare(`SELECT * FROM place_images WHERE id = ? AND place_id = ?`)
-      .get(body.imageId, placeId) as Record<string, unknown> | undefined;
+    if (!isValidUuid(body.imageId)) {
+      return NextResponse.json({ error: "Image not found" }, { status: 404 });
+    }
+    const existing = await db.queryOne<Record<string, unknown>>(
+      `SELECT * FROM public.place_images WHERE id = $1 AND place_id = $2`,
+      [body.imageId, placeId]
+    );
     if (!existing) {
       return NextResponse.json({ error: "Image not found" }, { status: 404 });
     }
@@ -326,16 +348,21 @@ export async function PATCH(
       body.altText !== undefined
         ? sanitizeText(body.altText, 200)
         : String(existing.alt_text || "");
-    db.prepare(
-      `UPDATE place_images SET caption = ?, alt_text = ? WHERE id = ? AND place_id = ?`
-    ).run(caption, altText, body.imageId, placeId);
+    await db.execute(
+      `UPDATE public.place_images SET caption = $1, alt_text = $2 WHERE id = $3 AND place_id = $4`,
+      [caption, altText, body.imageId, placeId]
+    );
   }
 
-  syncPlaceImageColumns(db, placeId);
+  await syncPlaceImageColumns(db, placeId);
   revalidateDestinationCache(place.dest_slug, place.slug);
 
-  const updated = getLivePlaceById(placeId);
-  return NextResponse.json({ ok: true, images: updated?.images ?? [], place: updated });
+  const updated = await getLivePlaceById(placeId);
+  return NextResponse.json({
+    ok: true,
+    images: updated?.images ?? [],
+    place: updated,
+  });
 }
 
 export async function DELETE(
@@ -346,50 +373,52 @@ export async function DELETE(
   if (!auth.ok) return auth.response;
 
   const { id: placeId } = await context.params;
-  const { db, place } = getPlaceContext(placeId);
+  const { db, place } = await getPlaceContext(placeId);
   if (!place) {
     return NextResponse.json({ error: "Place not found" }, { status: 404 });
   }
 
   const imageId = sanitizeText(request.nextUrl.searchParams.get("imageId"), 80);
-  if (!imageId) {
+  if (!isValidUuid(imageId)) {
     return NextResponse.json({ error: "imageId required" }, { status: 400 });
   }
 
-  const target = db
-    .prepare(`SELECT * FROM place_images WHERE id = ? AND place_id = ?`)
-    .get(imageId, placeId) as
-    | { id: string; image_url: string; thumbnail_url: string | null }
-    | undefined;
+  const target = await db.queryOne<{
+    id: string;
+    image_url: string;
+    thumbnail_url: string | null;
+  }>(`SELECT * FROM public.place_images WHERE id = $1 AND place_id = $2`, [
+    imageId,
+    placeId,
+  ]);
   if (!target) {
     return NextResponse.json({ error: "Image not found" }, { status: 404 });
   }
 
-  db.prepare(`DELETE FROM place_images WHERE id = ? AND place_id = ?`).run(
-    imageId,
-    placeId
+  await db.execute(
+    `DELETE FROM public.place_images WHERE id = $1 AND place_id = $2`,
+    [imageId, placeId]
   );
 
-  // Re-index remaining display orders
-  const remaining = db
-    .prepare(
-      `SELECT id FROM place_images WHERE place_id = ? ORDER BY display_order ASC, created_at ASC`
-    )
-    .all(placeId) as Array<{ id: string }>;
-  const updOrder = db.prepare(
-    `UPDATE place_images SET display_order = ? WHERE id = ?`
+  const remaining = await db.query<{ id: string }>(
+    `SELECT id FROM public.place_images WHERE place_id = $1 ORDER BY display_order ASC, created_at ASC`,
+    [placeId]
   );
-  remaining.forEach((row, idx) => updOrder.run(idx, row.id));
-
-  syncPlaceImageColumns(db, placeId);
-
-  // Remove stored upload file ONLY if zero other records still reference it
-  safeDeleteUnreferencedUpload(db, target.image_url);
-  if (target.thumbnail_url && target.thumbnail_url !== target.image_url) {
-    safeDeleteUnreferencedUpload(db, target.thumbnail_url);
+  for (let idx = 0; idx < remaining.length; idx++) {
+    await db.execute(
+      `UPDATE public.place_images SET display_order = $1 WHERE id = $2`,
+      [idx, remaining[idx].id]
+    );
   }
 
-  recordAuditLog({
+  await syncPlaceImageColumns(db, placeId);
+
+  await safeDeleteUnreferencedUpload(db, target.image_url);
+  if (target.thumbnail_url && target.thumbnail_url !== target.image_url) {
+    await safeDeleteUnreferencedUpload(db, target.thumbnail_url);
+  }
+
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "DELETE_PLACE_IMAGE",
@@ -400,6 +429,10 @@ export async function DELETE(
   });
 
   revalidateDestinationCache(place.dest_slug, place.slug);
-  const updated = getLivePlaceById(placeId);
-  return NextResponse.json({ ok: true, images: updated?.images ?? [], place: updated });
+  const updated = await getLivePlaceById(placeId);
+  return NextResponse.json({
+    ok: true,
+    images: updated?.images ?? [],
+    place: updated,
+  });
 }

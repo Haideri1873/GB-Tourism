@@ -5,20 +5,30 @@ import { recordAuditLog, requireAdmin } from "@/lib/auth";
 import { safeDeleteUnreferencedUpload } from "@/lib/mediaStorage";
 import { getLivePlaceById } from "@/lib/publicData";
 import { revalidateDestinationCache } from "@/lib/revalidateCache";
-import { sanitizeRichText, sanitizeText, sanitizeUrl } from "@/lib/security";
+import {
+  isValidUuid,
+  sanitizeRichText,
+  sanitizeText,
+  sanitizeUrl,
+} from "@/lib/security";
 
-function getPlaceContext(placeId: string) {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT p.id, p.name, p.slug, d.slug AS dest_slug
-       FROM places p
-       LEFT JOIN destinations d ON d.id = p.destination_id
-       WHERE p.id = ?`
-    )
-    .get(placeId) as
-    | { id: string; name: string; slug: string; dest_slug: string | null }
-    | undefined;
+async function getPlaceContext(placeId: string) {
+  const db = await getDb();
+  if (!isValidUuid(placeId)) {
+    return { db, place: undefined };
+  }
+  const row = await db.queryOne<{
+    id: string;
+    name: string;
+    slug: string;
+    dest_slug: string | null;
+  }>(
+    `SELECT p.id, p.name, p.slug, d.slug AS dest_slug
+     FROM public.places p
+     LEFT JOIN public.destinations d ON d.id = p.destination_id
+     WHERE p.id = $1`,
+    [placeId]
+  );
   return { db, place: row };
 }
 
@@ -30,7 +40,7 @@ export async function POST(
   if (!auth.ok) return auth.response;
 
   const { id: placeId } = await context.params;
-  const { db, place } = getPlaceContext(placeId);
+  const { db, place } = await getPlaceContext(placeId);
   if (!place) {
     return NextResponse.json({ error: "Place not found" }, { status: 404 });
   }
@@ -51,15 +61,14 @@ export async function POST(
     );
   }
 
-  const maxOrderRow = db
-    .prepare(
-      `SELECT COALESCE(MAX(section_order), -1) AS max_order FROM place_content_sections WHERE place_id = ?`
-    )
-    .get(placeId) as { max_order: number };
+  const maxOrderRow = await db.queryOne<{ max_order: number }>(
+    `SELECT COALESCE(MAX(section_order), -1)::int AS max_order FROM public.place_content_sections WHERE place_id = $1`,
+    [placeId]
+  );
   const sectionOrder =
     body.sectionOrder !== undefined && Number.isFinite(Number(body.sectionOrder))
       ? Number(body.sectionOrder)
-      : Number(maxOrderRow.max_order) + 1;
+      : Number(maxOrderRow?.max_order ?? -1) + 1;
 
   const imageUrl = sanitizeUrl(body.imageUrl) || null;
   const imageCaption = sanitizeText(body.imageCaption, 250) || null;
@@ -67,23 +76,24 @@ export async function POST(
   const secId = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO place_content_sections (
+  await db.execute(
+    `INSERT INTO public.place_content_sections (
       id, place_id, heading, content, image_url, image_caption, section_order, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    secId,
-    placeId,
-    heading,
-    content,
-    imageUrl,
-    imageCaption,
-    sectionOrder,
-    now,
-    now
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [
+      secId,
+      placeId,
+      heading,
+      content,
+      imageUrl,
+      imageCaption,
+      sectionOrder,
+      now,
+      now,
+    ]
   );
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "CREATE_PLACE_SECTION",
@@ -94,7 +104,7 @@ export async function POST(
   });
 
   revalidateDestinationCache(place.dest_slug, place.slug);
-  const updated = getLivePlaceById(placeId);
+  const updated = await getLivePlaceById(placeId);
   return NextResponse.json(
     { ok: true, id: secId, sections: updated?.sections ?? [], place: updated },
     { status: 201 }
@@ -109,7 +119,7 @@ export async function PATCH(
   if (!auth.ok) return auth.response;
 
   const { id: placeId } = await context.params;
-  const { db, place } = getPlaceContext(placeId);
+  const { db, place } = await getPlaceContext(placeId);
   if (!place) {
     return NextResponse.json({ error: "Place not found" }, { status: 404 });
   }
@@ -124,22 +134,25 @@ export async function PATCH(
   const now = new Date().toISOString();
 
   if (Array.isArray(body.orderedIds)) {
-    const upd = db.prepare(
-      `UPDATE place_content_sections SET section_order = ?, updated_at = ? WHERE id = ? AND place_id = ?`
-    );
-    body.orderedIds.forEach((secId, index) => {
-      if (typeof secId === "string" && secId) {
-        upd.run(index, now, secId, placeId);
+    for (let index = 0; index < body.orderedIds.length; index++) {
+      const secId = body.orderedIds[index];
+      if (isValidUuid(secId)) {
+        await db.execute(
+          `UPDATE public.place_content_sections SET section_order = $1, updated_at = $2 WHERE id = $3 AND place_id = $4`,
+          [index, now, secId, placeId]
+        );
       }
-    });
+    }
   }
 
   if (typeof body.sectionId === "string" && body.sectionId) {
-    const existing = db
-      .prepare(
-        `SELECT * FROM place_content_sections WHERE id = ? AND place_id = ?`
-      )
-      .get(body.sectionId, placeId) as Record<string, unknown> | undefined;
+    if (!isValidUuid(body.sectionId)) {
+      return NextResponse.json({ error: "Section not found" }, { status: 404 });
+    }
+    const existing = await db.queryOne<Record<string, unknown>>(
+      `SELECT * FROM public.place_content_sections WHERE id = $1 AND place_id = $2`,
+      [body.sectionId, placeId]
+    );
     if (!existing) {
       return NextResponse.json({ error: "Section not found" }, { status: 404 });
     }
@@ -171,19 +184,20 @@ export async function PATCH(
       );
     }
 
-    db.prepare(
-      `UPDATE place_content_sections
-       SET heading = ?, content = ?, image_url = ?, image_caption = ?, updated_at = ?
-       WHERE id = ? AND place_id = ?`
-    ).run(heading, content, nextImg, imageCaption, now, body.sectionId, placeId);
+    await db.execute(
+      `UPDATE public.place_content_sections
+       SET heading = $1, content = $2, image_url = $3, image_caption = $4, updated_at = $5
+       WHERE id = $6 AND place_id = $7`,
+      [heading, content, nextImg, imageCaption, now, body.sectionId, placeId]
+    );
 
     if (oldImg && oldImg !== nextImg) {
-      safeDeleteUnreferencedUpload(db, oldImg);
+      await safeDeleteUnreferencedUpload(db, oldImg);
     }
   }
 
   revalidateDestinationCache(place.dest_slug, place.slug);
-  const updated = getLivePlaceById(placeId);
+  const updated = await getLivePlaceById(placeId);
   return NextResponse.json({
     ok: true,
     sections: updated?.sections ?? [],
@@ -199,46 +213,52 @@ export async function DELETE(
   if (!auth.ok) return auth.response;
 
   const { id: placeId } = await context.params;
-  const { db, place } = getPlaceContext(placeId);
+  const { db, place } = await getPlaceContext(placeId);
   if (!place) {
     return NextResponse.json({ error: "Place not found" }, { status: 404 });
   }
 
-  const sectionId = sanitizeText(request.nextUrl.searchParams.get("sectionId"), 80);
-  if (!sectionId) {
+  const sectionId = sanitizeText(
+    request.nextUrl.searchParams.get("sectionId"),
+    80
+  );
+  if (!isValidUuid(sectionId)) {
     return NextResponse.json({ error: "sectionId required" }, { status: 400 });
   }
 
-  const target = db
-    .prepare(
-      `SELECT id, heading, image_url FROM place_content_sections WHERE id = ? AND place_id = ?`
-    )
-    .get(sectionId, placeId) as
-    | { id: string; heading: string; image_url: string | null }
-    | undefined;
+  const target = await db.queryOne<{
+    id: string;
+    heading: string;
+    image_url: string | null;
+  }>(
+    `SELECT id, heading, image_url FROM public.place_content_sections WHERE id = $1 AND place_id = $2`,
+    [sectionId, placeId]
+  );
   if (!target) {
     return NextResponse.json({ error: "Section not found" }, { status: 404 });
   }
 
-  db.prepare(
-    `DELETE FROM place_content_sections WHERE id = ? AND place_id = ?`
-  ).run(sectionId, placeId);
+  await db.execute(
+    `DELETE FROM public.place_content_sections WHERE id = $1 AND place_id = $2`,
+    [sectionId, placeId]
+  );
 
   if (target.image_url) {
-    safeDeleteUnreferencedUpload(db, target.image_url);
+    await safeDeleteUnreferencedUpload(db, target.image_url);
   }
 
-  const remaining = db
-    .prepare(
-      `SELECT id FROM place_content_sections WHERE place_id = ? ORDER BY section_order ASC, created_at ASC`
-    )
-    .all(placeId) as Array<{ id: string }>;
-  const updOrder = db.prepare(
-    `UPDATE place_content_sections SET section_order = ? WHERE id = ?`
+  const remaining = await db.query<{ id: string }>(
+    `SELECT id FROM public.place_content_sections WHERE place_id = $1 ORDER BY section_order ASC, created_at ASC`,
+    [placeId]
   );
-  remaining.forEach((row, idx) => updOrder.run(idx, row.id));
+  for (let idx = 0; idx < remaining.length; idx++) {
+    await db.execute(
+      `UPDATE public.place_content_sections SET section_order = $1 WHERE id = $2`,
+      [idx, remaining[idx].id]
+    );
+  }
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "DELETE_PLACE_SECTION",
@@ -249,7 +269,7 @@ export async function DELETE(
   });
 
   revalidateDestinationCache(place.dest_slug, place.slug);
-  const updated = getLivePlaceById(placeId);
+  const updated = await getLivePlaceById(placeId);
   return NextResponse.json({
     ok: true,
     sections: updated?.sections ?? [],

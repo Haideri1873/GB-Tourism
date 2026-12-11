@@ -12,18 +12,29 @@ import {
   syncPlaceImageColumns,
 } from "@/lib/mediaStorage";
 import { revalidateDestinationCache } from "@/lib/revalidateCache";
-import { sanitizeRichText, sanitizeSlug, sanitizeText, sanitizeUrl } from "@/lib/security";
+import {
+  isValidUuid,
+  sanitizeRichText,
+  sanitizeSlug,
+  sanitizeText,
+  sanitizeUrl,
+} from "@/lib/security";
 
-function parseCoordinatePair(raw: unknown): { lat: number | null; lng: number | null } {
+function parseCoordinatePair(raw: unknown): {
+  lat: number | null;
+  lng: number | null;
+} {
   if (typeof raw !== "string" || !raw.trim()) return { lat: null, lng: null };
   const matches = raw.match(/-?\d+(?:\.\d+)?/g);
   if (!matches || matches.length < 2) return { lat: null, lng: null };
   let lat = Number(matches[0]);
   let lng = Number(matches[1]);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return { lat: null, lng: null };
+  if (!Number.isFinite(lat) || !Number.isFinite(lng))
+    return { lat: null, lng: null };
   if (/\bS\b/i.test(raw)) lat = -Math.abs(lat);
   if (/\bW\b/i.test(raw)) lng = -Math.abs(lng);
-  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return { lat: null, lng: null };
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180)
+    return { lat: null, lng: null };
   return { lat, lng };
 }
 
@@ -37,9 +48,7 @@ function sanitizeCategory(raw: unknown): string {
 
 function sanitizeStringArray(raw: unknown, maxLen = 80): string[] {
   if (!Array.isArray(raw)) return [];
-  return raw
-    .map((item) => sanitizeText(item, maxLen))
-    .filter(Boolean);
+  return raw.map((item) => sanitizeText(item, maxLen)).filter(Boolean);
 }
 
 function sanitizeUrlArray(raw: unknown): string[] {
@@ -53,11 +62,12 @@ export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request, "destinations:read");
   if (!auth.ok) return auth.response;
 
-  const destinationId = request.nextUrl.searchParams.get("destinationId") ?? undefined;
+  const destinationId =
+    request.nextUrl.searchParams.get("destinationId") ?? undefined;
   const category = request.nextUrl.searchParams.get("category") ?? undefined;
   const search = request.nextUrl.searchParams.get("search") ?? undefined;
 
-  const places = getLivePlaces({
+  const places = await getLivePlaces({
     destinationId,
     category,
     search,
@@ -89,19 +99,22 @@ export async function POST(request: NextRequest) {
   const address = sanitizeText(body.address, 250);
   const coordinates = sanitizeText(body.coordinates, 100);
 
-  if (!name || !destinationId || !description) {
+  if (!name || !isValidUuid(destinationId) || !description) {
     return NextResponse.json(
       { error: "Name, destination division, and description are required." },
       { status: 400 }
     );
   }
 
-  const db = getDb();
-  const dest = db
-    .prepare(`SELECT id, name, slug, image FROM destinations WHERE id = ?`)
-    .get(destinationId) as
-    | { id: string; name: string; slug: string; image: string | null }
-    | undefined;
+  const db = await getDb();
+  const dest = await db.queryOne<{
+    id: string;
+    name: string;
+    slug: string;
+    image: string | null;
+  }>(`SELECT id, name, slug, image FROM public.destinations WHERE id = $1`, [
+    destinationId,
+  ]);
   if (!dest) {
     return NextResponse.json(
       { error: "Selected destination does not exist." },
@@ -109,11 +122,10 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const duplicateInDest = db
-    .prepare(
-      `SELECT id FROM places WHERE destination_id = ? AND LOWER(name) = LOWER(?)`
-    )
-    .get(destinationId, name);
+  const duplicateInDest = await db.queryOne(
+    `SELECT id FROM public.places WHERE destination_id = $1 AND LOWER(name) = LOWER($2)`,
+    [destinationId, name]
+  );
   if (duplicateInDest) {
     return NextResponse.json(
       {
@@ -125,15 +137,17 @@ export async function POST(request: NextRequest) {
 
   let slug = sanitizeSlug(body.slug || name);
   if (!slug) slug = `place-${crypto.randomUUID().slice(0, 8)}`;
-  const slugConflict = db
-    .prepare(`SELECT id FROM places WHERE slug = ?`)
-    .get(slug);
+  const slugConflict = await db.queryOne(
+    `SELECT id FROM public.places WHERE slug = $1`,
+    [slug]
+  );
   if (slugConflict) {
     slug = `${slug}-${dest.slug}`;
   }
-  const slugConflict2 = db
-    .prepare(`SELECT id FROM places WHERE slug = ?`)
-    .get(slug);
+  const slugConflict2 = await db.queryOne(
+    `SELECT id FROM public.places WHERE slug = $1`,
+    [slug]
+  );
   if (slugConflict2) {
     slug = `${slug}-${crypto.randomUUID().slice(0, 5)}`;
   }
@@ -143,7 +157,9 @@ export async function POST(request: NextRequest) {
       ? Number(body.latitude)
       : null;
   let longitude =
-    body.longitude !== undefined && body.longitude !== null && body.longitude !== ""
+    body.longitude !== undefined &&
+    body.longitude !== null &&
+    body.longitude !== ""
       ? Number(body.longitude)
       : null;
   if (latitude !== null && !Number.isFinite(latitude)) latitude = null;
@@ -178,118 +194,135 @@ export async function POST(request: NextRequest) {
       : null;
   const bestTimeToVisit = sanitizeText(body.bestTimeToVisit, 500);
   const visitorInformation = sanitizeText(body.visitorInformation, 3000);
-  const isFeatured = body.isFeatured ? 1 : 0;
+  const isFeatured = Boolean(body.isFeatured);
   const status = body.status === "Draft" ? "Draft" : "Published";
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO places (
+  await db.execute(
+    `INSERT INTO public.places (
       id, destination_id, name, slug, category, short_intro, description,
       address, latitude, longitude, coordinates, best_time_to_visit, visitor_information,
       featured_image, gallery_json, amenities_json, activities_json, price_per_night,
       is_featured, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    dest.id,
-    name,
-    slug,
-    category,
-    shortIntro || `${category} in ${dest.name}, Gilgit-Baltistan.`,
-    description,
-    address || `${dest.name}, Gilgit-Baltistan`,
-    latitude,
-    longitude,
-    finalCoordinates,
-    bestTimeToVisit || "April to October for clear mountain roads and mild alpine weather.",
-    visitorInformation || `Located in ${dest.name}, Gilgit-Baltistan.`,
-    featuredImage,
-    JSON.stringify(gallery),
-    JSON.stringify(amenities),
-    JSON.stringify(activities),
-    pricePerNight,
-    isFeatured,
-    status,
-    now,
-    now
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16::jsonb, $17::jsonb, $18, $19, $20, $21, $22)`,
+    [
+      id,
+      dest.id,
+      name,
+      slug,
+      category,
+      shortIntro || `${category} in ${dest.name}, Gilgit-Baltistan.`,
+      description,
+      address || `${dest.name}, Gilgit-Baltistan`,
+      latitude,
+      longitude,
+      finalCoordinates,
+      bestTimeToVisit ||
+        "April to October for clear mountain roads and mild alpine weather.",
+      visitorInformation || `Located in ${dest.name}, Gilgit-Baltistan.`,
+      featuredImage,
+      JSON.stringify(gallery),
+      JSON.stringify(amenities),
+      JSON.stringify(activities),
+      pricePerNight,
+      isFeatured,
+      status,
+      now,
+      now,
+    ]
   );
 
   // Sync place_images records
-  const insImg = db.prepare(
-    `INSERT INTO place_images (
-      id, place_id, image_url, thumbnail_url, caption, alt_text, is_cover, display_order, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  const uniqueUrls = Array.from(
+    new Set([featuredImage, ...gallery].filter(Boolean))
   );
-  const uniqueUrls = Array.from(new Set([featuredImage, ...gallery].filter(Boolean)));
-  uniqueUrls.forEach((imgUrl, idx) => {
-    insImg.run(
-      crypto.randomUUID(),
-      id,
-      imgUrl,
-      imgUrl,
-      idx === 0 ? `${name} cover view` : `${name} gallery view ${idx + 1}`,
-      `${name} in ${dest.name}, Gilgit-Baltistan`,
-      imgUrl === featuredImage ? 1 : 0,
-      idx,
-      now
+  for (let idx = 0; idx < uniqueUrls.length; idx++) {
+    const imgUrl = uniqueUrls[idx];
+    await db.execute(
+      `INSERT INTO public.place_images (
+        id, place_id, image_url, thumbnail_url, caption, alt_text, is_cover, display_order, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        crypto.randomUUID(),
+        id,
+        imgUrl,
+        imgUrl,
+        idx === 0 ? `${name} cover view` : `${name} gallery view ${idx + 1}`,
+        `${name} in ${dest.name}, Gilgit-Baltistan`,
+        imgUrl === featuredImage,
+        idx,
+        now,
+      ]
     );
-  });
-  syncPlaceImageColumns(db, id);
+  }
+  await syncPlaceImageColumns(db, id);
 
-  // Create initial content sections if provided, or starter Historical Background section
-  const insSec = db.prepare(
-    `INSERT INTO place_content_sections (
-      id, place_id, heading, content, image_url, image_caption, section_order, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  );
+  // Create initial content sections
   if (Array.isArray(body.sections) && body.sections.length > 0) {
-    body.sections.forEach((sec: Record<string, unknown>, idx: number) => {
+    for (let idx = 0; idx < body.sections.length; idx++) {
+      const sec = body.sections[idx] as Record<string, unknown>;
       const heading = sanitizeText(sec.heading, 160);
       const content = sanitizeRichText(sec.content, 20000);
       if (heading && content) {
-        insSec.run(
-          crypto.randomUUID(),
-          id,
-          heading,
-          content,
-          sanitizeUrl(sec.imageUrl) || null,
-          sanitizeText(sec.imageCaption, 250) || null,
-          idx,
-          now,
-          now
+        await db.execute(
+          `INSERT INTO public.place_content_sections (
+            id, place_id, heading, content, image_url, image_caption, section_order, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [
+            crypto.randomUUID(),
+            id,
+            heading,
+            content,
+            sanitizeUrl(sec.imageUrl) || null,
+            sanitizeText(sec.imageCaption, 250) || null,
+            idx,
+            now,
+            now,
+          ]
         );
       }
-    });
+    }
   } else {
-    insSec.run(
-      crypto.randomUUID(),
-      id,
-      "Historical & Cultural Background",
-      `<p>${description}</p>`,
-      null,
-      null,
-      0,
-      now,
-      now
+    await db.execute(
+      `INSERT INTO public.place_content_sections (
+        id, place_id, heading, content, image_url, image_caption, section_order, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, NULL, NULL, 0, $5, $6)`,
+      [
+        crypto.randomUUID(),
+        id,
+        "Historical & Cultural Background",
+        `<p>${description}</p>`,
+        now,
+        now,
+      ]
     );
   }
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "CREATE_PLACE",
     resourceType: "place",
     resourceId: id,
-    details: { name, slug, category, destinationId: dest.id, destinationName: dest.name },
+    details: {
+      name,
+      slug,
+      category,
+      destinationId: dest.id,
+      destinationName: dest.name,
+    },
     request,
   });
 
   revalidateDestinationCache(dest.slug, slug);
-  const createdPlace = getLivePlaceById(id);
+  const createdPlace = await getLivePlaceById(id);
 
-  return NextResponse.json({ ok: true, id, slug, place: createdPlace }, { status: 201 });
+  return NextResponse.json(
+    { ok: true, id, slug, place: createdPlace },
+    { status: 201 }
+  );
 }
 
 export async function PATCH(request: NextRequest) {
@@ -304,14 +337,15 @@ export async function PATCH(request: NextRequest) {
   }
 
   const id = sanitizeText(body.id, 80);
-  if (!id) {
+  if (!isValidUuid(id)) {
     return NextResponse.json({ error: "Place id required" }, { status: 400 });
   }
 
-  const db = getDb();
-  const existing = db.prepare(`SELECT * FROM places WHERE id = ?`).get(id) as
-    | Record<string, unknown>
-    | undefined;
+  const db = await getDb();
+  const existing = await db.queryOne<Record<string, unknown>>(
+    `SELECT * FROM public.places WHERE id = $1`,
+    [id]
+  );
   if (!existing) {
     return NextResponse.json({ error: "Place not found" }, { status: 404 });
   }
@@ -320,11 +354,17 @@ export async function PATCH(request: NextRequest) {
     body.destinationId !== undefined
       ? sanitizeText(body.destinationId, 80)
       : String(existing.destination_id);
-  const dest = db
-    .prepare(`SELECT id, name, slug FROM destinations WHERE id = ?`)
-    .get(targetDestinationId) as
-    | { id: string; name: string; slug: string }
-    | undefined;
+  if (!isValidUuid(targetDestinationId)) {
+    return NextResponse.json(
+      { error: "Selected destination does not exist." },
+      { status: 400 }
+    );
+  }
+
+  const dest = await db.queryOne<{ id: string; name: string; slug: string }>(
+    `SELECT id, name, slug FROM public.destinations WHERE id = $1`,
+    [targetDestinationId]
+  );
   if (!dest) {
     return NextResponse.json(
       { error: "Selected destination does not exist." },
@@ -338,11 +378,10 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({ error: "Name cannot be empty" }, { status: 400 });
   }
 
-  const duplicateInDest = db
-    .prepare(
-      `SELECT id FROM places WHERE destination_id = ? AND LOWER(name) = LOWER(?) AND id != ?`
-    )
-    .get(dest.id, name, id);
+  const duplicateInDest = await db.queryOne(
+    `SELECT id FROM public.places WHERE destination_id = $1 AND LOWER(name) = LOWER($2) AND id != $3`,
+    [dest.id, name, id]
+  );
   if (duplicateInDest) {
     return NextResponse.json(
       { error: `"${name}" already exists under ${dest.name}.` },
@@ -398,9 +437,10 @@ export async function PATCH(request: NextRequest) {
   let slug =
     body.slug !== undefined ? sanitizeSlug(body.slug) : String(existing.slug);
   if (!slug) slug = String(existing.slug);
-  const slugConflict = db
-    .prepare(`SELECT id FROM places WHERE slug = ? AND id != ?`)
-    .get(slug, id);
+  const slugConflict = await db.queryOne(
+    `SELECT id FROM public.places WHERE slug = $1 AND id != $2`,
+    [slug, id]
+  );
   if (slugConflict) {
     slug = `${slug}-${id.slice(0, 5)}`;
   }
@@ -409,18 +449,31 @@ export async function PATCH(request: NextRequest) {
     body.featuredImage !== undefined
       ? sanitizeUrl(body.featuredImage) || String(existing.featured_image || "")
       : String(existing.featured_image || "");
-  const gallery =
-    body.gallery !== undefined
-      ? JSON.stringify(sanitizeUrlArray(body.gallery))
-      : String(existing.gallery_json || "[]");
-  const amenities =
+
+  const toJsonStr = (arr: unknown, existingVal: unknown) =>
+    arr !== undefined
+      ? JSON.stringify(arr)
+      : typeof existingVal === "string"
+        ? existingVal
+        : JSON.stringify(existingVal ?? []);
+
+  const gallery = toJsonStr(
+    body.gallery !== undefined ? sanitizeUrlArray(body.gallery) : undefined,
+    existing.gallery_json
+  );
+  const amenities = toJsonStr(
     body.amenities !== undefined
-      ? JSON.stringify(sanitizeStringArray(body.amenities))
-      : String(existing.amenities_json || "[]");
-  const activities =
+      ? sanitizeStringArray(body.amenities)
+      : undefined,
+    existing.amenities_json
+  );
+  const activities = toJsonStr(
     body.activities !== undefined
-      ? JSON.stringify(sanitizeStringArray(body.activities))
-      : String(existing.activities_json || "[]");
+      ? sanitizeStringArray(body.activities)
+      : undefined,
+    existing.activities_json
+  );
+
   const pricePerNight =
     body.pricePerNight !== undefined
       ? body.pricePerNight !== null && Number(body.pricePerNight) > 0
@@ -439,10 +492,8 @@ export async function PATCH(request: NextRequest) {
       : String(existing.visitor_information || "");
   const isFeatured =
     body.isFeatured !== undefined
-      ? body.isFeatured
-        ? 1
-        : 0
-      : Number(existing.is_featured);
+      ? Boolean(body.isFeatured)
+      : Boolean(existing.is_featured);
   const status =
     body.status !== undefined
       ? body.status === "Draft"
@@ -450,52 +501,60 @@ export async function PATCH(request: NextRequest) {
         : "Published"
       : String(existing.status);
 
-  const oldDest = db
-    .prepare(`SELECT slug FROM destinations WHERE id = ?`)
-    .get(String(existing.destination_id)) as { slug: string } | undefined;
-
-  db.prepare(
-    `UPDATE places SET
-      destination_id = ?, name = ?, slug = ?, category = ?, short_intro = ?,
-      description = ?, address = ?, latitude = ?, longitude = ?, coordinates = ?,
-      best_time_to_visit = ?, visitor_information = ?,
-      featured_image = ?, gallery_json = ?, amenities_json = ?, activities_json = ?,
-      price_per_night = ?, is_featured = ?, status = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(
-    dest.id,
-    name,
-    slug,
-    category,
-    shortIntro,
-    description,
-    address,
-    latitude,
-    longitude,
-    coordinates ||
-      (latitude !== null && longitude !== null
-        ? `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`
-        : ""),
-    bestTimeToVisit,
-    visitorInformation,
-    featuredImage,
-    gallery,
-    amenities,
-    activities,
-    pricePerNight,
-    isFeatured,
-    status,
-    new Date().toISOString(),
-    id
+  const oldDest = await db.queryOne<{ slug: string }>(
+    `SELECT slug FROM public.destinations WHERE id = $1`,
+    [String(existing.destination_id)]
   );
 
-  recordAuditLog({
+  await db.execute(
+    `UPDATE public.places SET
+      destination_id = $1, name = $2, slug = $3, category = $4, short_intro = $5,
+      description = $6, address = $7, latitude = $8, longitude = $9, coordinates = $10,
+      best_time_to_visit = $11, visitor_information = $12,
+      featured_image = $13, gallery_json = $14::jsonb, amenities_json = $15::jsonb, activities_json = $16::jsonb,
+      price_per_night = $17, is_featured = $18, status = $19, updated_at = $20
+     WHERE id = $21`,
+    [
+      dest.id,
+      name,
+      slug,
+      category,
+      shortIntro,
+      description,
+      address,
+      latitude,
+      longitude,
+      coordinates ||
+        (latitude !== null && longitude !== null
+          ? `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`
+          : ""),
+      bestTimeToVisit,
+      visitorInformation,
+      featuredImage,
+      gallery,
+      amenities,
+      activities,
+      pricePerNight,
+      isFeatured,
+      status,
+      new Date().toISOString(),
+      id,
+    ]
+  );
+
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "UPDATE_PLACE",
     resourceType: "place",
     resourceId: id,
-    details: { name, slug, destinationId: dest.id, destinationName: dest.name, status },
+    details: {
+      name,
+      slug,
+      destinationId: dest.id,
+      destinationName: dest.name,
+      status,
+    },
     request,
   });
 
@@ -503,7 +562,7 @@ export async function PATCH(request: NextRequest) {
     revalidateDestinationCache(oldDest.slug, String(existing.slug));
   }
   revalidateDestinationCache(dest.slug, slug);
-  const updatedPlace = getLivePlaceById(id);
+  const updatedPlace = await getLivePlaceById(id);
 
   return NextResponse.json({ ok: true, place: updatedPlace });
 }
@@ -521,47 +580,52 @@ export async function DELETE(request: NextRequest) {
       // ignore empty body
     }
   }
-  if (!id) {
+  if (!isValidUuid(id)) {
     return NextResponse.json({ error: "Place id required" }, { status: 400 });
   }
 
-  const db = getDb();
-  const existing = db
-    .prepare(
-      `SELECT p.id, p.name, p.slug, p.destination_id, p.featured_image, p.gallery_json, d.slug AS dest_slug
-       FROM places p
-       LEFT JOIN destinations d ON d.id = p.destination_id
-       WHERE p.id = ?`
-    )
-    .get(id) as
-    | {
-        id: string;
-        name: string;
-        slug: string;
-        destination_id: string;
-        featured_image: string | null;
-        gallery_json: string | null;
-        dest_slug: string | null;
-      }
-    | undefined;
+  const db = await getDb();
+  const existing = await db.queryOne<{
+    id: string;
+    name: string;
+    slug: string;
+    destination_id: string;
+    featured_image: string | null;
+    gallery_json: unknown;
+    dest_slug: string | null;
+  }>(
+    `SELECT p.id, p.name, p.slug, p.destination_id, p.featured_image, p.gallery_json, d.slug AS dest_slug
+     FROM public.places p
+     LEFT JOIN public.destinations d ON d.id = p.destination_id
+     WHERE p.id = $1`,
+    [id]
+  );
   if (!existing) {
     return NextResponse.json({ error: "Place not found" }, { status: 404 });
   }
 
-  const placeImgs = db
-    .prepare(`SELECT image_url, thumbnail_url FROM place_images WHERE place_id = ?`)
-    .all(id) as Array<{ image_url: string; thumbnail_url: string | null }>;
-  const secImgs = db
-    .prepare(`SELECT image_url FROM place_content_sections WHERE place_id = ? AND image_url IS NOT NULL`)
-    .all(id) as Array<{ image_url: string }>;
+  const [placeImgs, secImgs] = await Promise.all([
+    db.query<{ image_url: string; thumbnail_url: string | null }>(
+      `SELECT image_url, thumbnail_url FROM public.place_images WHERE place_id = $1`,
+      [id]
+    ),
+    db.query<{ image_url: string }>(
+      `SELECT image_url FROM public.place_content_sections WHERE place_id = $1 AND image_url IS NOT NULL`,
+      [id]
+    ),
+  ]);
 
   const candidateUrls = new Set<string>();
   if (existing.featured_image) candidateUrls.add(existing.featured_image);
-  try {
-    const g = JSON.parse(existing.gallery_json || "[]");
-    if (Array.isArray(g)) g.forEach((u) => candidateUrls.add(String(u)));
-  } catch {
-    // ignore malformed json
+  if (Array.isArray(existing.gallery_json)) {
+    existing.gallery_json.forEach((u) => candidateUrls.add(String(u)));
+  } else if (typeof existing.gallery_json === "string") {
+    try {
+      const g = JSON.parse(existing.gallery_json);
+      if (Array.isArray(g)) g.forEach((u) => candidateUrls.add(String(u)));
+    } catch {
+      // ignore
+    }
   }
   placeImgs.forEach((pi) => {
     candidateUrls.add(pi.image_url);
@@ -569,13 +633,13 @@ export async function DELETE(request: NextRequest) {
   });
   secImgs.forEach((si) => candidateUrls.add(si.image_url));
 
-  db.prepare(`DELETE FROM places WHERE id = ?`).run(id);
+  await db.execute(`DELETE FROM public.places WHERE id = $1`, [id]);
 
   for (const url of candidateUrls) {
-    safeDeleteUnreferencedUpload(db, url);
+    await safeDeleteUnreferencedUpload(db, url);
   }
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "DELETE_PLACE",

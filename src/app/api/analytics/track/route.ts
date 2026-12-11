@@ -18,10 +18,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: true });
     }
     const referrer = sanitizeText(body.referrer, 240);
-    const db = getDb();
-    db.prepare(
-      `INSERT INTO page_views (id, path, referrer, created_at) VALUES (?, ?, ?, ?)`
-    ).run(crypto.randomUUID(), cleanPath, referrer || null, new Date().toISOString());
+    const db = await getDb();
+    await db.execute(
+      `INSERT INTO public.page_views (id, path, referrer, created_at) VALUES ($1, $2, $3, $4)`,
+      [
+        crypto.randomUUID(),
+        cleanPath,
+        referrer || null,
+        new Date().toISOString(),
+      ]
+    );
     return NextResponse.json({ ok: true });
   } catch {
     return NextResponse.json({ ok: false }, { status: 400 });

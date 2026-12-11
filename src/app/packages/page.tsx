@@ -5,7 +5,7 @@ import { PackagesClient } from "@/components/PackagesClient";
 
 async function LivePackagesLoader() {
   await connection();
-  const tours = getLiveTours({ includeUnpublished: false });
+  const tours = await getLiveTours({ includeUnpublished: false });
   return <PackagesClient initialPackages={tours} />;
 }
 

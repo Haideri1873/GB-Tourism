@@ -1,38 +1,41 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
 import { createNotification, recordAuditLog, requireAdmin } from "@/lib/auth";
-import { escapeCsvCell, sanitizeText } from "@/lib/security";
+import { escapeCsvCell, isValidUuid, sanitizeText } from "@/lib/security";
 import {
   getGatewayCapabilities,
   getPaymentGatewayConfig,
 } from "@/lib/payments";
 import { sendPaymentReceiptEmail } from "@/lib/mailer";
+import { resolveReceiptProofUrl } from "@/lib/mediaStorage";
 
 export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request, "payments:read");
   if (!auth.ok) return auth.response;
 
-  const db = getDb();
+  const db = await getDb();
   const status = request.nextUrl.searchParams.get("status") || "All";
   const format = request.nextUrl.searchParams.get("format");
 
-  const rows = db
-    .prepare(
-      `
+  const rows = await db.query<Record<string, unknown>>(
+    `
       SELECT
-        p.*,
-        b.reference_code as booking_reference,
+        p.id, p.booking_id, p.transaction_ref, p.amount, p.currency,
+        p.payment_method, p.payment_status, p.refund_status, p.gateway_provider,
+        p.gateway_session_id, p.sender_account, p.customer_reference,
+        p.proof_url, p.verification_status, p.webhook_verified::int AS webhook_verified,
+        p.paid_at, p.created_at,
+        b.reference_code AS booking_reference,
         b.item_title,
         b.booking_status,
-        c.full_name as customer_name,
-        c.email as customer_email
-      FROM payments p
-      JOIN bookings b ON b.id = p.booking_id
-      JOIN customers c ON c.id = b.customer_id
+        c.full_name AS customer_name,
+        c.email AS customer_email
+      FROM public.payments p
+      JOIN public.bookings b ON b.id = p.booking_id
+      JOIN public.customers c ON c.id = b.customer_id
       ORDER BY p.created_at DESC
     `
-    )
-    .all() as Record<string, unknown>[];
+  );
 
   const filtered =
     status === "All" ? rows : rows.filter((r) => r.payment_status === status);
@@ -77,14 +80,23 @@ export async function GET(request: NextRequest) {
     });
   }
 
+  const resolvedPayments = await Promise.all(
+    filtered.map(async (r) => ({
+      ...r,
+      proof_url: await resolveReceiptProofUrl(
+        typeof r.proof_url === "string" ? r.proof_url : null
+      ),
+    }))
+  );
+
   const capabilities = getGatewayCapabilities();
   return NextResponse.json({
-    payments: filtered,
+    payments: resolvedPayments,
     gatewayConfigured: Boolean(
       capabilities.customWebhookConfigured || capabilities.stripeKeyConfigured
     ),
     capabilities,
-    config: getPaymentGatewayConfig(),
+    config: await getPaymentGatewayConfig(),
   });
 }
 
@@ -100,27 +112,34 @@ export async function PATCH(request: NextRequest) {
   }
 
   const id = sanitizeText(body.id, 80);
-  if (!id) {
+  if (!isValidUuid(id)) {
     return NextResponse.json({ error: "Payment id required" }, { status: 400 });
   }
 
-  const db = getDb();
-  const existing = db
-    .prepare(
-      `SELECT p.*, b.reference_code, b.item_title, c.full_name as customer_name, c.email as customer_email
-       FROM payments p
-       JOIN bookings b ON b.id = p.booking_id
-       JOIN customers c ON c.id = b.customer_id
-       WHERE p.id = ?`
-    )
-    .get(id) as Record<string, string | number | null> | undefined;
+  const db = await getDb();
+  const existing = await db.queryOne<Record<string, unknown>>(
+    `SELECT p.*, b.reference_code, b.item_title, c.full_name AS customer_name, c.email AS customer_email
+     FROM public.payments p
+     JOIN public.bookings b ON b.id = p.booking_id
+     JOIN public.customers c ON c.id = b.customer_id
+     WHERE p.id = $1`,
+    [id]
+  );
   if (!existing) {
-    return NextResponse.json({ error: "Payment record not found" }, { status: 404 });
+    return NextResponse.json(
+      { error: "Payment record not found" },
+      { status: 404 }
+    );
   }
 
   const allowedPay = new Set(["Pending", "Paid", "Failed", "Refunded"]);
   const allowedRefund = new Set(["None", "Requested", "Processed"]);
-  const allowedVerify = new Set(["Unverified", "Submitted", "Verified", "Rejected"]);
+  const allowedVerify = new Set([
+    "Unverified",
+    "Submitted",
+    "Verified",
+    "Rejected",
+  ]);
 
   const nextVerifyStatus =
     typeof body.verificationStatus === "string" &&
@@ -150,20 +169,30 @@ export async function PATCH(request: NextRequest) {
 
   const now = new Date().toISOString();
   const paidAt =
-    nextPayStatus === "Paid" ? (existing.paid_at as string | null) || now : existing.paid_at;
+    nextPayStatus === "Paid"
+      ? (existing.paid_at as string | null) || now
+      : existing.paid_at;
 
-  db.prepare(
-    `UPDATE payments SET payment_status = ?, refund_status = ?, payment_method = ?, verification_status = ?, paid_at = ? WHERE id = ?`
-  ).run(nextPayStatus, nextRefundStatus, paymentMethod, finalVerifyStatus, paidAt, id);
+  await db.execute(
+    `UPDATE public.payments
+     SET payment_status = $1, refund_status = $2, payment_method = $3, verification_status = $4, paid_at = $5
+     WHERE id = $6`,
+    [nextPayStatus, nextRefundStatus, paymentMethod, finalVerifyStatus, paidAt, id]
+  );
 
   const mappedBookingPayStatus =
     nextPayStatus === "Pending" ? "Unpaid" : nextPayStatus;
-  db.prepare(
-    `UPDATE bookings SET payment_status = ?, booking_status = CASE WHEN ? = 'Paid' AND booking_status = 'Pending' THEN 'Confirmed' ELSE booking_status END, updated_at = ? WHERE id = ?`
-  ).run(mappedBookingPayStatus, mappedBookingPayStatus, now, String(existing.booking_id));
+  await db.execute(
+    `UPDATE public.bookings
+     SET payment_status = $1,
+         booking_status = CASE WHEN $2 = 'Paid' AND booking_status = 'Pending' THEN 'Confirmed' ELSE booking_status END,
+         updated_at = $3
+     WHERE id = $4`,
+    [mappedBookingPayStatus, mappedBookingPayStatus, now, String(existing.booking_id)]
+  );
 
   if (nextPayStatus === "Paid" && existing.payment_status !== "Paid") {
-    createNotification({
+    await createNotification({
       type: "payment_success",
       title: "Payment Recorded",
       message: `${existing.reference_code} (${existing.item_title}) marked Paid — PKR ${Number(existing.amount).toLocaleString("en-US")}.`,
@@ -184,7 +213,7 @@ export async function PATCH(request: NextRequest) {
     }
   }
 
-  recordAuditLog({
+  await recordAuditLog({
     adminId: auth.admin.id,
     adminEmail: auth.admin.email,
     action: "UPDATE_PAYMENT",

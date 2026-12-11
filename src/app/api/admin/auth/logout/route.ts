@@ -17,14 +17,15 @@ export async function POST(request: NextRequest) {
   const admin = await getCurrentAdmin(request);
 
   if (rawToken) {
-    const db = getDb();
-    db.prepare(`UPDATE admin_sessions SET revoked = 1 WHERE token_hash = ?`).run(
-      hashToken(rawToken)
+    const db = await getDb();
+    await db.execute(
+      `UPDATE public.admin_sessions SET revoked = TRUE WHERE token_hash = $1`,
+      [hashToken(rawToken)]
     );
   }
 
   if (admin) {
-    recordAuditLog({
+    await recordAuditLog({
       adminId: admin.id,
       adminEmail: admin.email,
       action: "ADMIN_LOGOUT",
